@@ -1113,24 +1113,38 @@ def parse_mixed_line(
             _Q_CHARS = ("\u2200", "\u2203")
             _Q_REL = ("\u2208", "\u2286", "\u2282", ":")
             _Q_DOM_CONT = (",", "\u00d7", "\u2297", "\u2295", "\u222a", "\u2229", "\u2192", "[", "'", "\u2019", ")", "]", "}", ".", ";", ":", "+", "-")
+            _OP_NO_WIDE_GAP = set("=<>+-:,;([{" + "\u2192\u21d2\u2208\u2286\u2282\u2245\u2261\u2264\u2265\u2260\u00d7\u2297\u2295\u222a\u2229\u02da\u00b0\u2200\u2203\u22a2")
             while j < len(atoms) and is_math[j]:
                 a = atoms[j]
                 if a.kind == "space":
                     for g in a.glyphs:
                         g.mark(Disposition.EXCLUDED, "math_inline_space")
-                    # Peek ahead past consecutive spaces to see if a quantifier block just ended
+                    # Peek ahead past consecutive spaces to see if a quantifier block just ended or a wide clause gap exists
                     k_nxt = j + 1
                     while k_nxt < len(atoms) and is_math[k_nxt] and atoms[k_nxt].kind == "space":
                         k_nxt += 1
+                    emitted_sp = False
                     if q_state in (2, 4) and q_depth == 0 and k_nxt < len(atoms) and is_math[k_nxt]:
                         nxt_a = atoms[k_nxt]
                         nxt_ch = nxt_a.glyphs[0].char if nxt_a.glyphs else (nxt_a.text[0] if nxt_a.text else "")
                         if q_state == 2 and nxt_ch not in _Q_REL and nxt_ch not in (",", "'", "\u2019", ".", ";", ")", "]", "}"):
                             math_nodes.append(SymbolNode(r"\,", kind="space"))
                             q_state = 0
+                            emitted_sp = True
                         elif q_state == 4 and nxt_ch not in _Q_DOM_CONT:
                             math_nodes.append(SymbolNode(r"\,", kind="space"))
                             q_state = 0
+                            emitted_sp = True
+                    # Preserve wide multi-space clause breaks (>= 5.5pt) between two non-operator math expressions
+                    # (e.g., `for all a, b in Ob_D  D[a,b] = C[a,b]` -> `\Ob_{\cat{D}}\,\cat{D}[a,b]`)
+                    if not emitted_sp and j > i and k_nxt < len(atoms) and is_math[k_nxt] and atoms[j - 1].kind != "space":
+                        gap_w = atoms[k_nxt].x0 - atoms[j - 1].x1
+                        prev_a = atoms[j - 1]
+                        nxt_a = atoms[k_nxt]
+                        prev_last = prev_a.glyphs[-1].char if prev_a.glyphs else (prev_a.text[-1] if prev_a.text else "")
+                        nxt_first = nxt_a.glyphs[0].char if nxt_a.glyphs else (nxt_a.text[0] if nxt_a.text else "")
+                        if gap_w >= 5.5 and prev_last not in _OP_NO_WIDE_GAP and nxt_first not in _OP_NO_WIDE_GAP and nxt_first not in ")]},.;:":
+                            math_nodes.append(SymbolNode(r"\,", kind="space"))
                 else:
                     if a.node is not None:
                         math_nodes.append(a.node)

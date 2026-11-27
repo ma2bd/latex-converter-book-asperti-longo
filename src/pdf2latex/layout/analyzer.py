@@ -1169,6 +1169,35 @@ def _unwrap_outer_textbf(s: str) -> str:
     return s
 
 
+def _first_word_width(line: VisualLine) -> float:
+    """Measure horizontal width (pt) of the first whitespace-delimited token on a VisualLine."""
+    nonsp = [it for it in line.items if it.glyph.char.strip()]
+    if not nonsp:
+        return 0.0
+    x0 = nonsp[0].glyph.bbox.x0
+    x1 = nonsp[0].glyph.bbox.x1
+    started = False
+    for it in line.items:
+        if not started:
+            if it.glyph.char.strip():
+                started = True
+                x0 = it.glyph.bbox.x0
+                x1 = it.glyph.bbox.x1
+        else:
+            if not it.glyph.char.strip():
+                break
+            x1 = max(x1, it.glyph.bbox.x1)
+    return max(0.0, x1 - x0)
+
+
+_POST_LIST_STARTERS = (
+    "Note ", "Then ", "Moreover", "Conversely", "The ", "A ", "As ", "Now ", "Since ",
+    "Given ", "What ", "That ", "For ", "However", "Indeed", "Clearly", "Finally",
+    "(Note", "where ", "Result:", "Proof", "In ", "We ", "It ", "This ", "These ",
+    "An ", "By ", "Here ", "Notice ", "Observe ", "Recall ", "Consider ", "Another ",
+)
+
+
 def _collect_paragraph_lines(
     lines: list[VisualLine],
     start: int,
@@ -1178,9 +1207,10 @@ def _collect_paragraph_lines(
     allow_italic_continuation: bool = False,
     stop_on_list: bool = False,
 ) -> tuple[list[VisualLine], int, bool, BBox]:
-    """Group consecutive lines into a single logical paragraph using vertical gaps & indents."""
+    """Group consecutive lines into a single logical paragraph using vertical gaps, indents, and hard returns."""
     group = [lines[start]]
     bb = lines[start].bbox
+    is_list_item = bool(_LIST_ITEM_RE.match(lines[start].stripped_text))
     j = start + 1
     while j < len(lines):
         if j in consumed:
@@ -1203,8 +1233,21 @@ def _collect_paragraph_lines(
         if nxt.baseline_y - group[-1].baseline_y > profile.paragraph_gap_threshold:
             break
         # Paragraph first-line indent check (Word indents new paragraphs at x0 >= 71pt vs left margin ~57pt)
-        if nxt.x0 >= 70.0 and group[-1].x0 < 66.0 and not _LIST_ITEM_RE.match(group[0].stripped_text):
+        if nxt.x0 >= 70.0 and group[-1].x0 < 66.0 and not is_list_item:
             break
+        # List-item end detection via explicit Word hard-return geometry:
+        # if the current list-item line ended with clause/sentence punctuation well short of the right margin
+        # (so the first word of `nxt` would easily have fit on `group[-1]`), AND either `nxt` outdents back
+        # toward the body margin or begins a distinct post-list sentence/remark, end the list item here!
+        if is_list_item:
+            cur_t = group[-1].stripped_text
+            fw = _first_word_width(nxt)
+            hard_return = bool(cur_t) and cur_t[-1] in ".;:?!" and (group[-1].x1 + 12.0 + fw < 490.0)
+            outdented = group[0].x0 >= 66.0 and nxt.x0 <= group[0].x0 - 4.0
+            if hard_return and (outdented or ntxt.startswith(_POST_LIST_STARTERS)):
+                break
+            if outdented and cur_t and cur_t[-1] in ".;:?!":
+                break
         # Stop if switching sharply from italic theorem statement to upright prose after a sentence end
         if group[-1].is_mostly_italic and not nxt.is_mostly_italic and group[-1].stripped_text.endswith("."):
             if not allow_italic_continuation:

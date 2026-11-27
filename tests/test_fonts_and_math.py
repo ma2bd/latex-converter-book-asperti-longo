@@ -195,3 +195,41 @@ def test_baseline_not_inverted_by_heavy_subscripts() -> None:
     roles = [(it.glyph.char, it.role) for it in lines[0].items]
     assert roles[:3] == [("=", ScriptRole.MAIN), ("i", ScriptRole.MAIN), ("d", ScriptRole.MAIN)]
     assert all(r == ScriptRole.SUB for _, r in roles[3:])
+
+
+def test_list_item_stops_before_outdented_paragraph() -> None:
+    from pdf2latex.geometry import VisualLine, build_visual_lines
+    from pdf2latex.layout.analyzer import _collect_paragraph_lines
+    from pdf2latex.profile import load_profile
+
+    def make_line(text: str, x0: float, y: float) -> VisualLine:
+        gs = []
+        cx = x0
+        for idx, ch in enumerate(text):
+            w = 5.0 if ch != " " else 3.0
+            gs.append(
+                Glyph(
+                    glyph_id=f"p001_g{int(y)}_{idx}",
+                    page=1,
+                    char=ch,
+                    codepoint=ord(ch),
+                    font="Times-Italic",
+                    size=12.0,
+                    flags=2,
+                    bbox=BBox(cx, y - 10.0, cx + w, y + 2.0),
+                    origin_x=cx,
+                    baseline_y=y,
+                    color=0,
+                    render_order=idx,
+                )
+            )
+            cx += w
+        return build_visual_lines(gs, page=1, profile=load_profile())[0]
+
+    lines = [
+        make_line("3. identities coincide with those of C.", x0=77.0, y=100.0),
+        make_line("A subcategory is full if every hom-set matches.", x0=58.0, y=118.0),
+    ]
+    grp, next_i, _, _ = _collect_paragraph_lines(lines, 0, set(), load_profile(), stop_on_list=True)
+    assert len(grp) == 1
+    assert next_i == 1
