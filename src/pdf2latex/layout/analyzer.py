@@ -6,7 +6,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-from pdf2latex.diagrams import DiagramGraph, parse_vector_diagrams
+from pdf2latex.diagrams import DiagramGraph, RasterDiagramResult, parse_raster_diagram, parse_vector_diagrams
 from pdf2latex.fonts import MappedKind, map_glyph
 from pdf2latex.geometry import (
     LineGlyph,
@@ -39,7 +39,7 @@ _UNNUMBERED_ENV_RE = re.compile(
     r"^(Definition|Proposition|Lemma|Theorem|Corollary|Remark|Remarks|Example|Examples|Exercise|Exercises|Conventions|Notation|References|Note)\b[.:]?\s*(.*)$"
 )
 _PROOF_RE = re.compile(r"^Proof[.:]*\s*(.*)$")
-_LIST_ITEM_RE = re.compile(r"^([-–•]|\d+[.)]|i{1,3}v?[.)]|[a-d][.)]|\(\d+\))\s+(.+)$")
+_LIST_ITEM_RE = re.compile(r"^([-–•]|\d+[.)]|i{1,3}v?[a-d]?[.)]|[a-d][.)]|\(\d+\))\s+(.+)$")
 _UNDERSCORE_RUN_RE = re.compile(r"_{4,}")
 
 
@@ -491,7 +491,11 @@ def _extract_table_block(
     )
 
 
-def analyze_page_layout(page_ir: PageIR, profile: BookProfile) -> PageLayout:
+def analyze_page_layout(
+    page_ir: PageIR,
+    profile: BookProfile,
+    pdf_doc: Any | None = None,
+) -> PageLayout:
     """Analyze a single PageIR into ordered semantic LayoutBlocks."""
     overbraces, vector_rule_bars = classify_page_primitives(page_ir, profile)
     body_glyphs = _strip_header_footer(page_ir, profile)
@@ -523,18 +527,42 @@ def analyze_page_layout(page_ir: PageIR, profile: BookProfile) -> PageLayout:
             )
         )
 
-    # Add raster bitmap images as clearly marked DiagramFallbackBlocks
+    # Reconstruct embedded 1-bit raster diagrams deterministically into editable tikz-cd
+    # when pdf_doc is available; fall back to local vector PDF only if reconstruction fails confidence gate.
     for img in page_ir.images:
-        blocks.append(
-            LayoutBlock(
-                kind="diagram_fallback",
-                page=page_ir.page,
-                y0=img.bbox.y0,
-                y1=img.bbox.y1,
-                bbox=img.bbox,
-                image=img,
+        raster_res: RasterDiagramResult | None = None
+        if pdf_doc is not None:
+            raster_res = parse_raster_diagram(pdf_doc, img)
+        if raster_res is not None and raster_res.success:
+            joined = "\n\\qquad\n".join(raster_res.tikzcd_blocks)
+            blocks.append(
+                LayoutBlock(
+                    kind="raster_diagram",
+                    page=page_ir.page,
+                    y0=img.bbox.y0,
+                    y1=img.bbox.y1,
+                    bbox=img.bbox,
+                    latex="\\[\n" + joined + "\n\\]",
+                    image=img,
+                    meta={
+                        "diagram_count": raster_res.diagram_count,
+                        "node_count": raster_res.node_count,
+                        "edge_count": raster_res.edge_count,
+                    },
+                )
             )
-        )
+        else:
+            blocks.append(
+                LayoutBlock(
+                    kind="diagram_fallback",
+                    page=page_ir.page,
+                    y0=img.bbox.y0,
+                    y1=img.bbox.y1,
+                    bbox=img.bbox,
+                    image=img,
+                    meta={"fallback_reason": raster_res.reason if raster_res else "no_pdf_doc"},
+                )
+            )
 
     consumed_line_idxs: set[int] = set()
 

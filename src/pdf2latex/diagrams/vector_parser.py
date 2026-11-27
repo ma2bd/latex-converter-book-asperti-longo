@@ -355,7 +355,10 @@ def _serialize_tikzcd(nodes: list[DiagramNode], edges: list[DiagramEdge]) -> str
             if node is None:
                 cells.append("")
                 continue
-            cell_parts = [node.latex]
+            node_tex = node.latex
+            if node_tex.startswith("["):
+                node_tex = "{" + node_tex + "}"
+            cell_parts = [node_tex]
             for e in outgoing.get(node.node_id, []):
                 dst = by_id.get(e.dst_id)
                 if dst is None:
@@ -369,7 +372,7 @@ def _serialize_tikzcd(nodes: list[DiagramNode], edges: list[DiagramEdge]) -> str
                     continue
                 if e.label_latex:
                     swap = "'" if e.swap_label else ""
-                    cell_parts.append(f'\\arrow[{dir_str}, "{e.label_latex}"{swap}]')
+                    cell_parts.append(f'\\arrow[{dir_str}, "{{{e.label_latex}}}"{swap}]')
                 else:
                     cell_parts.append(f"\\arrow[{dir_str}]")
             cells.append(" ".join(cell_parts))

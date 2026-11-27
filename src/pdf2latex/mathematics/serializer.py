@@ -111,15 +111,17 @@ def serialize_math_node(node: MathNode) -> str:
 
 
 def _normalize_angle_pairs(s: str) -> str:
-    """Convert pairing angle brackets `<expr1, expr2>` to `\\langle expr1, expr2 \\rangle` conservatively."""
-    # Only replace simple non-nested `<... , ...>` pairs where no `=` or `\le` precedes `<`
+    """Convert pairing angle brackets `<expr1, expr2>` (including `<,>`) to `\\langle ... \\rangle` conservatively."""
     def repl(m: re.Match[str]) -> str:
         inner = m.group(1)
         if "," in inner and "<" not in inner and ">" not in inner and len(inner) <= 60:
-            return r"\langle " + inner.strip() + r"\rangle "
+            inner_s = inner.strip()
+            if inner_s == ",":
+                return r"\langle,\rangle "
+            return r"\langle " + inner_s + r"\rangle "
         return m.group(0)
 
-    return re.sub(r"<([^<>]{2,60})>", repl, s)
+    return re.sub(r"<([^<>]{1,60})>", repl, s)
 
 
 def serialize_mixed_segments(

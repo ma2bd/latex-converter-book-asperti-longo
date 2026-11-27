@@ -1,0 +1,961 @@
+"""Deterministic geometric parser for 1-bit Classic Mac QuickDraw raster diagrams -> editable tikz-cd.
+
+Extracts connected components directly from the source PDF's embedded 1-bit monochrome
+images at build time:
+  1. Recognizes text glyphs via exact Classic Mac QuickDraw 72-dpi bitmap font hashing.
+  2. Extracts solid straight/curved arrows (via pixel-skeleton geodesic diameter & tip density)
+     and dashed/dotted straight/curved arrows (via collinear dash/dot + arrowhead clustering).
+  3. Splits side-by-side diagrams inside a single bitmap image, maps nodes onto a 2D grid,
+     associates edge labels with left/right swap side, handles parallel arrows (`shift left/right`)
+     and curved arrows (`bend left/right`), and serializes clean editable `tikz-cd`.
+"""
+
+from __future__ import annotations
+
+import collections
+import io
+import math
+from dataclasses import dataclass, field
+
+import numpy as np
+import pymupdf
+from PIL import Image
+
+from pdf2latex.diagrams.mac_bitmap_font import MAC_BITMAP_FONT, BitmapGlyphSpec, hash_bitmap
+from pdf2latex.model import BBox, RasterImage
+
+
+@dataclass
+class _Comp:
+    x0: int
+    y0: int
+    x1: int
+    y1: int
+    pts: list[tuple[int, int]]  # (y, x)
+    spec: BitmapGlyphSpec | None = None
+
+    @property
+    def w(self) -> int:
+        return self.x1 - self.x0
+
+    @property
+    def h(self) -> int:
+        return self.y1 - self.y0
+
+    @property
+    def cx(self) -> float:
+        return (self.x0 + self.x1) * 0.5
+
+    @property
+    def cy(self) -> float:
+        return (self.y0 + self.y1) * 0.5
+
+    @property
+    def bbox(self) -> BBox:
+        return BBox(float(self.x0), float(self.y0), float(self.x1), float(self.y1))
+
+
+@dataclass
+class _RArrow:
+    tail: tuple[float, float]
+    head: tuple[float, float]
+    dashed: bool = False
+    bend: str = ""  # "", "bend left", "bend right"
+    is_equals: bool = False
+    pts_bbox: BBox = field(default_factory=lambda: BBox(0, 0, 0, 0))
+
+    @property
+    def bbox(self) -> BBox:
+        return BBox(
+            min(self.tail[0], self.head[0]),
+            min(self.tail[1], self.head[1]),
+            max(self.tail[0], self.head[0]),
+            max(self.tail[1], self.head[1]),
+        )
+
+
+@dataclass
+class _RGlyph:
+    x0: float
+    y0: float
+    x1: float
+    y1: float
+    latex: str
+    kind: str = "glyph"  # glyph or comma_or_prime
+
+    @property
+    def bbox(self) -> BBox:
+        return BBox(self.x0, self.y0, self.x1, self.y1)
+
+
+@dataclass
+class RasterDiagramResult:
+    """Result of deterministic raster-to-tikzcd reconstruction for a single embedded bitmap."""
+
+    image_id: str
+    page: int
+    success: bool
+    tikzcd_blocks: list[str] = field(default_factory=list)
+    diagram_count: int = 0
+    node_count: int = 0
+    edge_count: int = 0
+    unrecognized_components: int = 0
+    reason: str = ""
+
+
+def _extract_ccs(ink: np.ndarray) -> list[_Comp]:
+    h, w = ink.shape
+    vis = np.zeros((h, w), dtype=bool)
+    comps: list[_Comp] = []
+    for y in range(h):
+        for x in range(w):
+            if ink[y, x] and not vis[y, x]:
+                st = [(y, x)]
+                vis[y, x] = True
+                pts: list[tuple[int, int]] = []
+                y0 = y1 = y
+                x0 = x1 = x
+                while st:
+                    cy, cx = st.pop()
+                    pts.append((cy, cx))
+                    if cy < y0:
+                        y0 = cy
+                    if cy > y1:
+                        y1 = cy
+                    if cx < x0:
+                        x0 = cx
+                    if cx > x1:
+                        x1 = cx
+                    for dy in (-1, 0, 1):
+                        ny = cy + dy
+                        if 0 <= ny < h:
+                            for dx in (-1, 0, 1):
+                                nx = cx + dx
+                                if 0 <= nx < w and ink[ny, nx] and not vis[ny, nx]:
+                                    vis[ny, nx] = True
+                                    st.append((ny, nx))
+                comps.append(_Comp(x0=x0, y0=y0, x1=x1 + 1, y1=y1 + 1, pts=pts))
+    return comps
+
+
+def _dist(a: tuple[float, float], b: tuple[float, float]) -> float:
+    return math.hypot(a[0] - b[0], a[1] - b[1])
+
+
+def _point_to_box_dist(pt: tuple[float, float], bb: BBox) -> float:
+    dx = max(bb.x0 - pt[0], 0.0, pt[0] - bb.x1)
+    dy = max(bb.y0 - pt[1], 0.0, pt[1] - bb.y1)
+    return math.hypot(dx, dy)
+
+
+def _point_to_segment_dist(
+    pt: tuple[float, float], a: tuple[float, float], b: tuple[float, float]
+) -> float:
+    vx, vy = b[0] - a[0], b[1] - a[1]
+    wx, wy = pt[0] - a[0], pt[1] - a[1]
+    c1 = vx * wx + vy * wy
+    if c1 <= 0:
+        return math.hypot(pt[0] - a[0], pt[1] - a[1])
+    c2 = vx * vx + vy * vy
+    if c2 <= c1:
+        return math.hypot(pt[0] - b[0], pt[1] - b[1])
+    t = c1 / c2
+    return math.hypot(pt[0] - (a[0] + t * vx), pt[1] - (a[1] + t * vy))
+
+
+def _geodesic_endpoints(pts: list[tuple[int, int]]) -> tuple[tuple[int, int], tuple[int, int], list[tuple[int, int]]]:
+    """2-pass BFS on 8-connected pixel graph to find geodesic diameter endpoints and path."""
+    pt_set = set(pts)
+
+    def bfs(start: tuple[int, int]) -> tuple[tuple[int, int], dict[tuple[int, int], tuple[int, int] | None]]:
+        q = collections.deque([start])
+        parent: dict[tuple[int, int], tuple[int, int] | None] = {start: None}
+        farthest = start
+        while q:
+            cur = q.popleft()
+            farthest = cur
+            cy, cx = cur
+            for dy in (-1, 0, 1):
+                for dx in (-1, 0, 1):
+                    if dy == 0 and dx == 0:
+                        continue
+                    nb = (cy + dy, cx + dx)
+                    if nb in pt_set and nb not in parent:
+                        parent[nb] = cur
+                        q.append(nb)
+        return farthest, parent
+
+    u, _ = bfs(pts[0])
+    v, parent = bfs(u)
+    path: list[tuple[int, int]] = []
+    cur: tuple[int, int] | None = v
+    while cur is not None:
+        path.append(cur)
+        cur = parent[cur]
+    path.reverse()
+    return u, v, path
+
+
+def _max_perp_dev(path: list[tuple[int, int]]) -> tuple[float, int, float]:
+    """Return (max_abs_dev, argmax_idx, signed_dev) of pixel path from its chord."""
+    if len(path) < 3:
+        return 0.0, 0, 0.0
+    y0, x0 = float(path[0][0]), float(path[0][1])
+    y1, x1 = float(path[-1][0]), float(path[-1][1])
+    vx, vy = x1 - x0, y1 - y0
+    chord = math.hypot(vx, vy)
+    if chord < 1e-6:
+        return 0.0, 0, 0.0
+    max_d = 0.0
+    best_k = 0
+    signed_best = 0.0
+    for k in range(1, len(path) - 1):
+        py, px = float(path[k][0]), float(path[k][1])
+        sp = (vx * (py - y0) - vy * (px - x0)) / chord
+        if abs(sp) > max_d:
+            max_d = abs(sp)
+            best_k = k
+            signed_best = sp
+    return max_d, best_k, signed_best
+
+
+def _make_arrow_from_path(
+    path: list[tuple[int, int]],
+    pt_set: set[tuple[int, int]],
+    *,
+    force_head_at_end: bool | None = None,
+) -> _RArrow | None:
+    if len(path) < 8:
+        return None
+    p1 = (float(path[0][1]), float(path[0][0]))
+    p2 = (float(path[-1][1]), float(path[-1][0]))
+    chord = _dist(p1, p2)
+    if chord < 12.0:
+        return None
+
+    def local_mass(pt: tuple[float, float], r: int = 5) -> int:
+        px, py = int(pt[0]), int(pt[1])
+        return sum(
+            1
+            for dy in range(-r, r + 1)
+            for dx in range(-r, r + 1)
+            if (py + dy, px + dx) in pt_set
+        )
+
+    m1 = local_mass(p1, 5)
+    m2 = local_mass(p2, 5)
+    if m1 == m2:
+        m1 = local_mass(p1, 7)
+        m2 = local_mass(p2, 7)
+
+    xs = [p[1] for p in path]
+    ys = [p[0] for p in path]
+    bb = BBox(float(min(xs)), float(min(ys)), float(max(xs)), float(max(ys)))
+
+    if force_head_at_end is True:
+        tail, head = p1, p2
+        path_dir = path
+        is_equals = False
+    elif force_head_at_end is False:
+        tail, head = p2, p1
+        path_dir = list(reversed(path))
+        is_equals = False
+    else:
+        is_equals = max(m1, m2) <= 10 and (bb.height <= 2.5 or bb.width <= 2.5)
+        if m1 > m2:
+            tail, head = p2, p1
+            path_dir = list(reversed(path))
+        else:
+            tail, head = p1, p2
+            path_dir = path
+
+    bend = ""
+    max_d, _k, signed_d = _max_perp_dev(path_dir)
+    if chord > 20.0 and max_d / chord >= 0.11 and max_d >= 5.0:
+        bend = "bend left" if signed_d < 0 else "bend right"
+
+    return _RArrow(tail=tail, head=head, dashed=False, bend=bend, is_equals=is_equals, pts_bbox=bb)
+
+
+def _parse_solid_arrows(comp: _Comp, ink: np.ndarray, depth: int = 0) -> list[_RArrow]:
+    """Parse a large connected component into 1 straight/curved arrow, or recursively split
+    touching V/L-joined straight arrows (e.g. pullback arrowheads touching at a vertex)."""
+    if len(comp.pts) < 10:
+        return []
+    u, v, path = _geodesic_endpoints(comp.pts)
+    pt_set = set(comp.pts)
+    max_d, k_corner, _signed = _max_perp_dev(path)
+
+    # Check if two straight arrows meet at a sharp corner k_corner!
+    if depth < 2 and max_d >= 6.0 and 10 <= k_corner <= len(path) - 10:
+        left_path = path[: k_corner + 1]
+        right_path = path[k_corner:]
+        d_left, _, _ = _max_perp_dev(left_path)
+        d_right, _, _ = _max_perp_dev(right_path)
+        l_len = _dist((float(left_path[0][1]), float(left_path[0][0])), (float(left_path[-1][1]), float(left_path[-1][0])))
+        r_len = _dist((float(right_path[0][1]), float(right_path[0][0])), (float(right_path[-1][1]), float(right_path[-1][0])))
+        # If both arms are straight (or one is straight and the other is long), split at the corner!
+        if l_len >= 14.0 and r_len >= 14.0 and (d_left <= 5.5 and d_right <= 5.5):
+            # Check if the corner itself is the arrowhead junction (high pixel density at corner)
+            a1 = _make_arrow_from_path(left_path, pt_set)
+            a2 = _make_arrow_from_path(right_path, pt_set)
+            res: list[_RArrow] = []
+            if a1 is not None:
+                res.append(a1)
+            if a2 is not None:
+                res.append(a2)
+            if res:
+                return res
+
+    single = _make_arrow_from_path(path, pt_set)
+    return [single] if single is not None else []
+
+
+def _assemble_dashed_arrows(
+    dash_comps: list[_Comp],
+    head_comps: list[_Comp],
+    free_dots: list[_Comp],
+) -> tuple[list[_RArrow], set[int]]:
+    """Group collinear dash/dot + arrowhead components into dashed _RArrow edges."""
+    candidates: list[tuple[int, _Comp, str]] = []
+    for c in dash_comps:
+        candidates.append((id(c), c, c.spec.kind if c.spec else "dash_h"))
+    for c in head_comps:
+        candidates.append((id(c), c, "head"))
+    for c in free_dots:
+        candidates.append((id(c), c, "dot"))
+
+    if not candidates:
+        return [], set()
+
+    # Spatial proximity graph between dash/dot/head pieces (within 13px)
+    n = len(candidates)
+    adj: list[list[int]] = [[] for _ in range(n)]
+    for i in range(n):
+        ci = candidates[i][1]
+        for j in range(i + 1, n):
+            cj = candidates[j][1]
+            # Distance between bounding boxes
+            dx = max(0, max(ci.x0 - cj.x1, cj.x0 - ci.x1))
+            dy = max(0, max(ci.y0 - cj.y1, cj.y0 - ci.y1))
+            if math.hypot(dx, dy) <= 13.0:
+                # Prevent mixing perpendicular pure horiz & vert dashes unless one is a head/dot
+                ki, kj = candidates[i][2], candidates[j][2]
+                if (ki == "dash_h" and kj == "dash_v") or (ki == "dash_v" and kj == "dash_h"):
+                    continue
+                adj[i].append(j)
+                adj[j].append(i)
+
+    vis = [False] * n
+    arrows: list[_RArrow] = []
+    used_ids: set[int] = set()
+
+    for i in range(n):
+        if vis[i]:
+            continue
+        comp_idxs: list[int] = []
+        st = [i]
+        vis[i] = True
+        while st:
+            cur = st.pop()
+            comp_idxs.append(cur)
+            for nb in adj[cur]:
+                if not vis[nb]:
+                    vis[nb] = True
+                    st.append(nb)
+
+        group = [candidates[k] for k in comp_idxs]
+        has_head = any(k == "head" for _, _, k in group)
+        dash_cnt = sum(1 for _, _, k in group if k in ("dash_h", "dash_v", "dash_d", "dot"))
+        # Need >= 3 collinear pieces, OR >= 2 pieces with an explicit arrowhead!
+        if not (dash_cnt >= 3 or (has_head and dash_cnt >= 1)):
+            continue
+
+        all_pts = [pt for _, c, _ in group for pt in c.pts]
+        xs = [p[1] for p in all_pts]
+        ys = [p[0] for p in all_pts]
+        span = math.hypot(max(xs) - min(xs), max(ys) - min(ys))
+        if span < 14.0:
+            continue
+
+        # Find two farthest centers among group components
+        centers = [(c.cx, c.cy) for _, c, _ in group]
+        p1, p2 = centers[0], centers[0]
+        best_d = -1.0
+        for a in range(len(centers)):
+            for b in range(a + 1, len(centers)):
+                d = _dist(centers[a], centers[b])
+                if d > best_d:
+                    best_d = d
+                    p1, p2 = centers[a], centers[b]
+
+        # Determine head end from explicit `head` component or denser end
+        heads_in_grp = [c for _, c, k in group if k == "head"]
+        if heads_in_grp:
+            hc = (heads_in_grp[0].cx, heads_in_grp[0].cy)
+            if _dist(hc, p1) < _dist(hc, p2):
+                tail, head = p2, p1
+            else:
+                tail, head = p1, p2
+        else:
+            # Check mass near p1 vs p2
+            m1 = sum(len(c.pts) for _, c, _ in group if _dist((c.cx, c.cy), p1) <= 10.0)
+            m2 = sum(len(c.pts) for _, c, _ in group if _dist((c.cx, c.cy), p2) <= 10.0)
+            tail, head = (p2, p1) if m1 > m2 else (p1, p2)
+
+        # Check bend for curved dashed arrows!
+        bend = ""
+        chord = _dist(tail, head)
+        vx, vy = head[0] - tail[0], head[1] - tail[1]
+        max_dev = 0.0
+        signed_max = 0.0
+        for cx, cy in centers:
+            sp = (vx * (cy - tail[1]) - vy * (cx - tail[0])) / (chord + 1e-6)
+            if abs(sp) > max_dev:
+                max_dev = abs(sp)
+                signed_max = sp
+        if chord > 20.0 and max_dev / chord >= 0.14 and max_dev >= 6.0:
+            bend = "bend left" if signed_max < 0 else "bend right"
+
+        bb = BBox(float(min(xs)), float(min(ys)), float(max(xs)), float(max(ys)))
+        arrows.append(_RArrow(tail=tail, head=head, dashed=True, bend=bend, pts_bbox=bb))
+        for cid, _, _ in group:
+            used_ids.add(cid)
+
+    return arrows, used_ids
+
+
+def _format_token_latex(glyphs: list[_RGlyph]) -> str:
+    """Convert a cluster of recognized bitmap glyphs into clean LaTeX math (with sub/superscripts)."""
+    gs = sorted(glyphs, key=lambda g: (round(g.x0, 1), g.y0))
+    if not gs:
+        return ""
+
+    # Determine dominant baseline `y1` (bottom of non-descender/non-delimiter glyphs)
+    # Descenders (`g`, `p`, `q`, `y`, `j`, `\rho`, `\psi`, `\delta`, `\eta`, `\mu`, `\gamma`, `\xi`) hang ~2-3px below baseline.
+    _DESCENDERS = {"g", "p", "q", "y", "j", r"\rho", r"\psi", r"\delta", r"\eta", r"\mu", r"\gamma", r"\xi", r"\phi"}
+    _TALL_DELIMS = {"(", ")", "[", "]", r"\{", r"\}", r"\lceil"}
+
+    eff_y1s: list[tuple[float, float]] = []  # (eff_y1, x0)
+    for g in gs:
+        if g.latex in _TALL_DELIMS or g.kind == "comma_or_prime" or g.latex in (r"\circ", "*", "-", "+"):
+            continue
+        ey = g.y1 - 2.0 if g.latex in _DESCENDERS else g.y1
+        eff_y1s.append((ey, g.x0))
+
+    if eff_y1s:
+        leftmost_x = min(x for _, x in eff_y1s)
+        bins: dict[float, list[float]] = {}
+        for ey, x in eff_y1s:
+            b = round(ey / 2.0) * 2.0
+            bins.setdefault(b, []).append(x)
+        anchor_y1 = max(
+            bins.items(),
+            key=lambda kv: (len(kv[1]), 1 if any(abs(x - leftmost_x) <= 2.0 for x in kv[1]) else 0, -kv[0]),
+        )[0]
+    else:
+        anchor_y1 = max(g.y1 for g in gs)
+
+    out: list[str] = []
+    i = 0
+    while i < len(gs):
+        g = gs[i]
+        # Resolve comma vs prime contextually using y-position relative to anchor_y1
+        tok = g.latex
+        if g.kind == "comma_or_prime":
+            tok = "'" if (anchor_y1 - g.y1) >= 2.5 else ","
+            role = "main"
+        elif tok in _TALL_DELIMS or tok in (r"\circ", r"\times", r"\otimes", r"\to", r"\Rightarrow", r"\Leftrightarrow", "+", "="):
+            role = "main"
+        else:
+            ey = g.y1 - 2.0 if tok in _DESCENDERS else g.y1
+            dy = ey - anchor_y1
+            if i > 0 and dy >= 2.2:
+                role = "sub"
+            elif i > 0 and dy <= -2.4:
+                role = "sup"
+            else:
+                role = "main"
+
+        if role == "main":
+            if out and out[-1].startswith("\\") and tok and tok[0].isalpha():
+                out.append(" ")
+            out.append(tok)
+            i += 1
+        else:
+            s_toks: list[str] = []
+            while i < len(gs):
+                gi = gs[i]
+                ti = gi.latex
+                if gi.kind == "comma_or_prime":
+                    ri = "main"
+                elif ti in _TALL_DELIMS or ti in (r"\circ", r"\times", r"\otimes", r"\to", r"\Rightarrow", "+", "="):
+                    ri = "main"
+                else:
+                    eyi = gi.y1 - 2.0 if ti in _DESCENDERS else gi.y1
+                    dyi = eyi - anchor_y1
+                    ri = "sub" if dyi >= 2.2 else ("sup" if dyi <= -2.4 else "main")
+                if ri != role:
+                    break
+                if s_toks and s_toks[-1].startswith("\\") and ti and ti[0].isalpha():
+                    s_toks.append(" ")
+                s_toks.append(ti)
+                i += 1
+            body = "".join(s_toks).strip()
+            if body:
+                op = "_" if role == "sub" else "^"
+                if not out:
+                    out.append("{}")
+                elif out[-1].endswith("'") or out[-1].endswith("}") and (len(out) >= 2 and out[-1].startswith(("_", "^"))):
+                    out[-1] = "{" + out[-1] + "}"
+                out.append(f"{op}{{{body}}}")
+
+    res = "".join(out).strip()
+    # Replace standalone ASCII `x` between math operands with `\times` BEFORE inserting `\mathrm`/`\text`
+    import re
+
+    res = re.sub(r"(?<![\\A-Za-z])([A-Za-z0-9\)\}])x(?=[A-Za-z0-9\(\{\\])", r"\1\\times ", res)
+    # Fix double-scripts like `a'^{b}` or `a_{b}_{c}`
+    res = re.sub(r"([A-Za-z0-9\}\)])'([_^]\{)", r"{\1'}\2", res)
+    res = re.sub(r"(_\{[^{}]*\})(_\{)", r"{\1}\2", res)
+    res = re.sub(r"(\^\{[^{}]*\})(\^\{)", r"{\1}\2", res)
+    # Tidy common multi-letter math identifiers in diagrams
+    for raw_w, tex_w in (
+        ("eval", r"\mathrm{eval}"),
+        ("Eval", r"\mathrm{Eval}"),
+        ("Diag", r"\mathrm{Diag}"),
+        ("proj", r"\mathrm{proj}"),
+        ("false", r"\mathrm{false}"),
+        ("fst", r"\mathrm{fst}"),
+        ("snd", r"\mathrm{snd}"),
+        ("dom", r"\mathrm{dom}"),
+        ("cod", r"\mathrm{cod}"),
+        ("iso", r"\mathrm{iso}"),
+        ("Obj", r"\mathrm{Obj}"),
+        ("Mor", r"\mathrm{Mor}"),
+    ):
+        res = res.replace(raw_w, tex_w)
+    # Wrap standalone `in` before bold category (`in\mathbf{C}`) cleanly
+    res = re.sub(r"\bin(?=\\mathbf\{)", r"\\text{in }", res)
+    res = re.sub(r"\bin(?=_\{)", r"\\mathrm{in}", res)
+    return res
+
+
+def _cluster_1d(values: list[float], tol: float) -> list[float]:
+    if not values:
+        return []
+    sv = sorted(values)
+    groups: list[list[float]] = [[sv[0]]]
+    for v in sv[1:]:
+        if v - groups[-1][-1] <= tol:
+            groups[-1].append(v)
+        else:
+            groups.append([v])
+    return [round(sum(g) / len(g), 2) for g in groups]
+
+
+def _nearest_idx(val: float, centers: list[float]) -> int:
+    return min(range(len(centers)), key=lambda i: abs(centers[i] - val))
+
+
+def parse_raster_diagram(doc: pymupdf.Document, image: RasterImage) -> RasterDiagramResult:
+    """Attempt deterministic pixel-exact reconstruction of an embedded 1-bit bitmap into editable tikz-cd."""
+    ext = doc.extract_image(image.xref)
+    im = Image.open(io.BytesIO(ext["image"])).convert("L")
+    arr = np.array(im)
+    ink = (arr >= 128) if (arr < 128).mean() > 0.5 else (arr < 128)
+
+    comps = _extract_ccs(ink)
+    if not comps:
+        return RasterDiagramResult(image.image_id, image.page, False, reason="empty_bitmap")
+
+    # Step 1: Classify every connected component
+    solid_arrows: list[_RArrow] = []
+    dash_comps: list[_Comp] = []
+    head_comps: list[_Comp] = []
+    dot_comps: list[_Comp] = []
+    glyph_comps: list[_Comp] = []
+    unrecognized = 0
+
+    for c in comps:
+        sub = np.zeros((c.h, c.w), dtype=np.uint8)
+        for py, px in c.pts:
+            sub[py - c.y0, px - c.x0] = 1
+        hsh = hash_bitmap(sub)
+        spec = MAC_BITMAP_FONT.get(hsh)
+        if spec is not None:
+            c.spec = spec
+            if spec.kind == "dot":
+                dot_comps.append(c)
+            elif spec.kind in ("dash_h", "dash_v", "dash_d"):
+                dash_comps.append(c)
+            elif spec.kind == "head":
+                head_comps.append(c)
+            else:
+                glyph_comps.append(c)
+            continue
+
+        # Not in QuickDraw font table -> test as solid straight/curved/V-joined arrow(s)
+        if c.w >= 14 or c.h >= 14:
+            parsed_arrs = _parse_solid_arrows(c, ink)
+            if parsed_arrs:
+                solid_arrows.extend(parsed_arrs)
+                continue
+
+        unrecognized += 1
+
+    # Strict confidence gate: zero unrecognized glyphs/components allowed!
+    if unrecognized > 0:
+        return RasterDiagramResult(
+            image.image_id,
+            image.page,
+            False,
+            unrecognized_components=unrecognized,
+            reason=f"unrecognized_components={unrecognized}",
+        )
+
+    # Step 2: Pair 1x1 dots with `i_stem`/`j_stem`/`one_or_i` (above), `m` left leg (`in`), and `!` (below)!
+    used_dot_ids: set[int] = set()
+    used_dash_as_bang: set[int] = set()
+    rglyphs: list[_RGlyph] = []
+    for gc in glyph_comps:
+        assert gc.spec is not None
+        y0 = float(gc.y0)
+        tex = gc.spec.latex
+        if gc.spec.kind in ("i_stem", "j_stem", "one_or_i"):
+            for dc in dot_comps:
+                if id(dc) in used_dot_ids:
+                    continue
+                if abs(dc.cx - gc.cx) <= 2.5 and 0.5 <= (gc.y0 - dc.y1) <= 4.5:
+                    used_dot_ids.add(id(dc))
+                    y0 = float(dc.y0)
+                    if gc.spec.kind == "one_or_i":
+                        tex = "i"
+                    break
+        elif tex == "m":
+            # In QuickDraw 72dpi, touching `i` + `n` has the exact same stem bitmap as `m`,
+            # distinguished by a 1x1 dot directly above its leftmost stem!
+            for dc in dot_comps:
+                if id(dc) in used_dot_ids:
+                    continue
+                if gc.x0 - 1.0 <= dc.cx <= gc.x0 + 3.5 and 0.5 <= (gc.y0 - dc.y1) <= 4.5:
+                    used_dot_ids.add(id(dc))
+                    y0 = float(dc.y0)
+                    tex = "in"
+                    break
+        elif tex == "!":
+            for dc in dot_comps:
+                if id(dc) in used_dot_ids:
+                    continue
+                if abs(dc.cx - gc.cx) <= 2.0 and 0.5 <= (dc.y0 - gc.y1) <= 3.5:
+                    used_dot_ids.add(id(dc))
+                    break
+        rglyphs.append(_RGlyph(float(gc.x0), y0, float(gc.x1), float(gc.y1), tex, gc.spec.kind))
+
+    # Check vertical dashes (`1x6`, `1x4`) with a 1x1 dot directly below -> `!` (unique arrow to terminal object!)
+    for dc_v in dash_comps:
+        if dc_v.spec is not None and dc_v.spec.kind == "dash_v" and 4 <= dc_v.h <= 7:
+            for dot in dot_comps:
+                if id(dot) in used_dot_ids:
+                    continue
+                if abs(dot.cx - dc_v.cx) <= 1.5 and 0.5 <= (dot.y0 - dc_v.y1) <= 3.0:
+                    used_dot_ids.add(id(dot))
+                    used_dash_as_bang.add(id(dc_v))
+                    rglyphs.append(_RGlyph(float(dc_v.x0), float(dc_v.y0), float(dc_v.x1), float(dot.y1), "!", "glyph"))
+                    break
+
+    rem_dash_comps = [c for c in dash_comps if id(c) not in used_dash_as_bang]
+    free_dots = [dc for dc in dot_comps if id(dc) not in used_dot_ids]
+
+    # Step 3: Assemble dashed/dotted arrows from remaining dash_comps + head_comps + free_dots
+    dashed_arrows, used_dash_ids = _assemble_dashed_arrows(rem_dash_comps, head_comps, free_dots)
+
+    # Any remaining horizontal dash not absorbed into a dashed arrow is `-`, tiny vertical/diag `1x2`/`2x2` is prime `'`
+    for c in rem_dash_comps:
+        if id(c) not in used_dash_ids and c.spec is not None:
+            if c.spec.kind == "dash_h" and c.w <= 7:
+                rglyphs.append(_RGlyph(float(c.x0), float(c.y0), float(c.x1), float(c.y1), "-", "glyph"))
+            elif c.spec.latex == "'" or (c.w <= 2 and c.h <= 3):
+                rglyphs.append(_RGlyph(float(c.x0), float(c.y0), float(c.x1), float(c.y1), "'", "comma_or_prime"))
+            elif c.spec.kind == "dash_v" and c.h >= 6:
+                rglyphs.append(_RGlyph(float(c.x0), float(c.y0), float(c.x1), float(c.y1), "|", "glyph"))
+
+    # Pair adjacent undirected horizontal lines (distance 2..5px) into `=` equality arrows, drop stray noise
+    all_arrows: list[_RArrow] = []
+    eq_used: set[int] = set()
+    for idx_a, a in enumerate(solid_arrows):
+        if idx_a in eq_used:
+            continue
+        if a.is_equals:
+            partner = None
+            for idx_b, b in enumerate(solid_arrows):
+                if idx_b <= idx_a or idx_b in eq_used or not b.is_equals:
+                    continue
+                if abs(a.bbox.cx - b.bbox.cx) <= 4.0 and 1.5 <= abs(a.bbox.cy - b.bbox.cy) <= 6.0:
+                    partner = idx_b
+                    break
+            if partner is not None:
+                eq_used.add(partner)
+                b = solid_arrows[partner]
+                my = (a.bbox.cy + b.bbox.cy) * 0.5
+                all_arrows.append(
+                    _RArrow(
+                        tail=(min(a.bbox.x0, b.bbox.x0), my),
+                        head=(max(a.bbox.x1, b.bbox.x1), my),
+                        is_equals=True,
+                        pts_bbox=a.bbox.union(b.bbox),
+                    )
+                )
+                continue
+        all_arrows.append(a)
+    all_arrows.extend(dashed_arrows)
+
+    if not all_arrows or len(rglyphs) < 2:
+        return RasterDiagramResult(
+            image.image_id, image.page, False, reason=f"insufficient_structure(arrows={len(all_arrows)},glyphs={len(rglyphs)})"
+        )
+
+    # Step 4: Group text glyphs into discrete node/edge-label tokens
+    n_g = len(rglyphs)
+    g_vis = [False] * n_g
+    token_groups: list[list[_RGlyph]] = []
+    for i in range(n_g):
+        if g_vis[i]:
+            continue
+        comp: list[_RGlyph] = []
+        st = [i]
+        g_vis[i] = True
+        while st:
+            cur = st.pop()
+            comp.append(rglyphs[cur])
+            b1 = rglyphs[cur].bbox
+            for j in range(n_g):
+                if g_vis[j]:
+                    continue
+                b2 = rglyphs[j].bbox
+                same_band = abs(b1.cy - b2.cy) <= 7.5
+                h_gap = max(0.0, max(b1.x0 - b2.x1, b2.x0 - b1.x1))
+                if same_band and h_gap <= 6.5:
+                    # Do not merge across a vertical arrow shaft separating two tokens
+                    gap_x0, gap_x1 = min(b1.x1, b2.x1), max(b1.x0, b2.x0)
+                    mid_y = (b1.cy + b2.cy) * 0.5
+                    blocked = any(
+                        abs(a.tail[0] - a.head[0]) <= 3.0
+                        and gap_x0 - 1.0 <= a.bbox.cx <= gap_x1 + 1.0
+                        and a.bbox.y0 <= mid_y <= a.bbox.y1
+                        for a in all_arrows
+                    )
+                    if not blocked:
+                        g_vis[j] = True
+                        st.append(j)
+        token_groups.append(comp)
+
+    token_boxes = [
+        BBox(
+            min(g.x0 for g in grp),
+            min(g.y0 for g in grp),
+            max(g.x1 for g in grp),
+            max(g.y1 for g in grp),
+        )
+        for grp in token_groups
+    ]
+
+    # Step 5: Cluster arrows into 1 or more side-by-side diagrams (via spatial proximity + shared node tokens)
+    n_arr = len(all_arrows)
+    adj_a: list[set[int]] = [set() for _ in range(n_arr)]
+    for i in range(n_arr):
+        bi = all_arrows[i].bbox.expanded(22.0, 22.0)
+        for j in range(i + 1, n_arr):
+            if bi.intersects(all_arrows[j].bbox):
+                adj_a[i].add(j)
+                adj_a[j].add(i)
+
+    tok_to_arrs: dict[int, list[int]] = {}
+    for ai, a in enumerate(all_arrows):
+        for ep in (a.tail, a.head):
+            best_ti = min(range(len(token_boxes)), key=lambda ti: _point_to_box_dist(ep, token_boxes[ti]))
+            if _point_to_box_dist(ep, token_boxes[best_ti]) <= 30.0:
+                tok_to_arrs.setdefault(best_ti, []).append(ai)
+    for alist in tok_to_arrs.values():
+        for i in range(len(alist)):
+            for j in range(i + 1, len(alist)):
+                adj_a[alist[i]].add(alist[j])
+                adj_a[alist[j]].add(alist[i])
+
+    a_vis = [False] * n_arr
+    clusters: list[list[_RArrow]] = []
+    for i in range(n_arr):
+        if a_vis[i]:
+            continue
+        cl: list[_RArrow] = []
+        st = [i]
+        a_vis[i] = True
+        while st:
+            cur = st.pop()
+            cl.append(all_arrows[cur])
+            for nb in adj_a[cur]:
+                if not a_vis[nb]:
+                    a_vis[nb] = True
+                    st.append(nb)
+        clusters.append(cl)
+    clusters.sort(key=lambda c: (min(a.bbox.y0 for a in c), min(a.bbox.x0 for a in c)))
+
+    # Assign each token group to its closest arrow cluster
+    cl_toks: list[list[int]] = [[] for _ in clusters]
+    for ti, tbb in enumerate(token_boxes):
+        best_ci = min(
+            range(len(clusters)),
+            key=lambda ci: min(
+                min(
+                    _point_to_segment_dist((tbb.cx, tbb.cy), a.tail, a.head),
+                    _point_to_box_dist(a.tail, tbb),
+                    _point_to_box_dist(a.head, tbb),
+                )
+                for a in clusters[ci]
+            ),
+        )
+        cl_toks[best_ci].append(ti)
+
+    # Step 6: Build tikz-cd for each cluster
+    tikzcd_blocks: list[str] = []
+    total_nodes = 0
+    total_edges = 0
+
+    for cl, t_idxs in zip(clusters, cl_toks):
+        if not t_idxs:
+            continue
+        endpoint_owners: set[int] = set()
+        for a in cl:
+            for ep in (a.tail, a.head):
+                best_ti = min(t_idxs, key=lambda ti: _point_to_box_dist(ep, token_boxes[ti]))
+                if _point_to_box_dist(ep, token_boxes[best_ti]) <= 24.0:
+                    endpoint_owners.add(best_ti)
+
+        node_idxs = [ti for ti in t_idxs if ti in endpoint_owners]
+        label_idxs = [ti for ti in t_idxs if ti not in endpoint_owners]
+        if len(node_idxs) < 2:
+            return RasterDiagramResult(
+                image.image_id, image.page, False, reason="fewer_than_2_nodes_resolved"
+            )
+
+        row_centers = _cluster_1d([token_boxes[ti].cy for ti in node_idxs], tol=22.0)
+        col_centers = _cluster_1d([token_boxes[ti].cx for ti in node_idxs], tol=28.0)
+
+        nodes: list[tuple[int, int, BBox, str]] = []  # (row, col, bb, latex)
+        used_cells: set[tuple[int, int]] = set()
+        for ti in node_idxs:
+            bb = token_boxes[ti]
+            r = _nearest_idx(bb.cy, row_centers)
+            c = _nearest_idx(bb.cx, col_centers)
+            while (r, c) in used_cells:
+                c += 1
+            used_cells.add((r, c))
+            nodes.append((r, c, bb, _format_token_latex(token_groups[ti])))
+
+        # Build edges
+        edges: list[dict] = []
+        for a in cl:
+            src_i = min(range(len(nodes)), key=lambda ni: _point_to_box_dist(a.tail, nodes[ni][2]))
+            dst_i = min(range(len(nodes)), key=lambda ni: _point_to_box_dist(a.head, nodes[ni][2]))
+            if src_i == dst_i:
+                continue
+            edges.append(
+                {
+                    "src": src_i,
+                    "dst": dst_i,
+                    "arrow": a,
+                    "label": "",
+                    "swap": False,
+                    "shift": "",
+                }
+            )
+
+        if not edges:
+            return RasterDiagramResult(image.image_id, image.page, False, reason="no_edges_resolved")
+
+        # Handle parallel arrows between same unordered node pair
+        pair_counts: dict[tuple[int, int], list[int]] = {}
+        for ei, e in enumerate(edges):
+            key = (min(e["src"], e["dst"]), max(e["src"], e["dst"]))
+            pair_counts.setdefault(key, []).append(ei)
+        for e_idxs in pair_counts.values():
+            if len(e_idxs) == 2:
+                e0, e1 = edges[e_idxs[0]], edges[e_idxs[1]]
+                if not e0["arrow"].bend and not e1["arrow"].bend:
+                    e0["shift"] = "shift left=0.8ex"
+                    e1["shift"] = "shift right=0.8ex"
+
+        # Assign edge labels to nearest arrow segment
+        for ti in label_idxs:
+            bb = token_boxes[ti]
+            best_e = min(
+                edges,
+                key=lambda e: _point_to_segment_dist((bb.cx, bb.cy), e["arrow"].tail, e["arrow"].head),
+            )
+            lbl = _format_token_latex(token_groups[ti])
+            best_e["label"] = (best_e["label"] + " " + lbl).strip() if best_e["label"] else lbl
+            a = best_e["arrow"]
+            vx, vy = a.head[0] - a.tail[0], a.head[1] - a.tail[1]
+            wx, wy = bb.cx - a.tail[0], bb.cy - a.tail[1]
+            best_e["swap"] = (vx * wy - vy * wx) > 0
+
+        # Serialize cluster to tikz-cd
+        max_r = max(n[0] for n in nodes)
+        max_c = max(n[1] for n in nodes)
+        grid = {(n[0], n[1]): ni for ni, n in enumerate(nodes)}
+        outgoing: dict[int, list[dict]] = {}
+        for e in edges:
+            outgoing.setdefault(e["src"], []).append(e)
+
+        row_lines: list[str] = []
+        for r in range(max_r + 1):
+            cells: list[str] = []
+            for c in range(max_c + 1):
+                ni = grid.get((r, c))
+                if ni is None:
+                    cells.append("")
+                    continue
+                node_tex = nodes[ni][3]
+                if node_tex.startswith("["):
+                    node_tex = "{" + node_tex + "}"
+                parts = [node_tex]
+                for e in outgoing.get(ni, []):
+                    dst = nodes[e["dst"]]
+                    dr = dst[0] - nodes[ni][0]
+                    dc = dst[1] - nodes[ni][1]
+                    dir_s = ("d" * dr if dr > 0 else "u" * (-dr)) + ("r" * dc if dc > 0 else "l" * (-dc))
+                    if not dir_s:
+                        continue
+                    opts = [dir_s]
+                    a: _RArrow = e["arrow"]
+                    if a.is_equals:
+                        opts.append("equal")
+                    elif a.dashed:
+                        opts.append("dashed")
+                    if a.bend:
+                        opts.append(a.bend)
+                    if e["shift"]:
+                        opts.append(e["shift"])
+                    if e["label"]:
+                        swap = "'" if e["swap"] else ""
+                        opts.append(f'"{{{e["label"]}}}"{swap}')
+                    parts.append("\\arrow[" + ", ".join(opts) + "]")
+                cells.append(" ".join(parts))
+            row_lines.append("  " + " & ".join(cells))
+
+        tikzcd_blocks.append("\\begin{tikzcd}\n" + " \\\\\n".join(row_lines) + "\n\\end{tikzcd}")
+        total_nodes += len(nodes)
+        total_edges += len(edges)
+
+    if not tikzcd_blocks:
+        return RasterDiagramResult(image.image_id, image.page, False, reason="no_tikzcd_produced")
+
+    return RasterDiagramResult(
+        image_id=image.image_id,
+        page=image.page,
+        success=True,
+        tikzcd_blocks=tikzcd_blocks,
+        diagram_count=len(tikzcd_blocks),
+        node_count=total_nodes,
+        edge_count=total_edges,
+    )

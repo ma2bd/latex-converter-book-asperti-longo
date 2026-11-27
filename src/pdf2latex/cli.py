@@ -7,6 +7,8 @@ import json
 import shutil
 from pathlib import Path
 
+import pymupdf
+
 from pdf2latex.document import AssembledBook, assemble_document
 from pdf2latex.emit import emit_latex_project
 from pdf2latex.extract import extract_document, sha256_file
@@ -70,7 +72,11 @@ def run_pipeline(
         shutil.rmtree(out_dir)
     profile = load_profile(profile_dir)
     page_irs = extract_document(pdf_path, pages=pages)
-    page_layouts = [analyze_page_layout(ir, profile) for ir in page_irs]
+    doc = pymupdf.open(pdf_path)
+    try:
+        page_layouts = [analyze_page_layout(ir, profile, pdf_doc=doc) for ir in page_irs]
+    finally:
+        doc.close()
     book = assemble_document(page_layouts, profile)
     emit_latex_project(book, pdf_path, out_dir)
     return book
@@ -160,6 +166,7 @@ def main(argv: list[str] | None = None) -> int:
             f"glyphs={report.total_glyphs}, pending={report.pending_glyphs_count}, "
             f"unresolved={len(report.unresolved_glyphs)}, "
             f"vec_diagrams={report.vector_diagrams_reconstructed}, "
+            f"raster_tikzcd={report.raster_diagrams_reconstructed}, "
             f"fallbacks={report.diagram_fallbacks}, "
             f"inf_rules={report.inference_rules_reconstructed}, "
             f"math_issues={len(report.math_issues)}"
@@ -190,7 +197,8 @@ def main(argv: list[str] | None = None) -> int:
             f"Validated: compile_ok={comp.success} ({comp.compiled_pages}p), "
             f"glyphs={report.total_glyphs}, pending={report.pending_glyphs_count}, "
             f"unresolved={len(report.unresolved_glyphs)}, math_issues={len(report.math_issues)}, "
-            f"vec_diagrams={report.vector_diagrams_reconstructed}, fallbacks={report.diagram_fallbacks}"
+            f"vec_diagrams={report.vector_diagrams_reconstructed}, "
+            f"raster_tikzcd={report.raster_diagrams_reconstructed}, fallbacks={report.diagram_fallbacks}"
         )
         print(f"Reports: {json_p}, {md_p}")
         if args.strict and (

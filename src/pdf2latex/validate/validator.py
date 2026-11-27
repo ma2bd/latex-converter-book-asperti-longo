@@ -45,6 +45,7 @@ class ValidationReport:
     total_proofs: int
     bib_entries_count: int
     vector_diagrams_reconstructed: int
+    raster_diagrams_reconstructed: int
     diagram_fallbacks: int
     inference_rules_reconstructed: int
     tables_reconstructed: int
@@ -66,6 +67,7 @@ class ValidationReport:
             "total_proofs": self.total_proofs,
             "bib_entries_count": self.bib_entries_count,
             "vector_diagrams_reconstructed": self.vector_diagrams_reconstructed,
+            "raster_diagrams_reconstructed": self.raster_diagrams_reconstructed,
             "diagram_fallbacks": self.diagram_fallbacks,
             "inference_rules_reconstructed": self.inference_rules_reconstructed,
             "tables_reconstructed": self.tables_reconstructed,
@@ -187,6 +189,7 @@ def validate_book(
         total_proofs=sum(c.proof_count for c in book.chapters),
         bib_entries_count=len(book.bib_entries),
         vector_diagrams_reconstructed=sum(c.vector_diagram_count for c in book.chapters),
+        raster_diagrams_reconstructed=sum(c.raster_diagram_count for c in book.chapters),
         diagram_fallbacks=sum(c.fallback_diagram_count for c in book.chapters),
         inference_rules_reconstructed=sum(c.inference_rule_count for c in book.chapters),
         tables_reconstructed=sum(c.table_count for c in book.chapters),
@@ -296,7 +299,8 @@ def write_coverage_reports(report: ValidationReport, report_dir: Path) -> tuple[
         f"| Proofs | {report.total_proofs} |",
         f"| Bibliography entries | {report.bib_entries_count} |",
         f"| Semantic vector diagrams reconstructed (`tikz-cd`) | {report.vector_diagrams_reconstructed} |",
-        f"| Raster diagram local vector fallbacks (reported separately) | {report.diagram_fallbacks} |",
+        f"| Semantic 1-bit raster diagrams reconstructed (`tikz-cd`) | {report.raster_diagrams_reconstructed} |",
+        f"| Diagram local vector fallbacks (reported separately) | {report.diagram_fallbacks} |",
         f"| Inference rules reconstructed | {report.inference_rules_reconstructed} |",
         f"| Tables reconstructed | {report.tables_reconstructed} |",
         f"| LaTeX/math syntax issues | {len(report.math_issues)} |",
@@ -359,7 +363,7 @@ def run_benchmark(
                 want = int(exp["vector_diagram_count"])
                 checks.append(("vector_diagram_count", got == want, f"got={got}, want={want}"))
             if "bitmap_diagram_count" in exp:
-                got = kinds["diagram_fallback"]
+                got = kinds["raster_diagram"] + kinds["diagram_fallback"]
                 want = int(exp["bitmap_diagram_count"])
                 checks.append(("bitmap_diagram_count", got == want, f"got={got}, want={want}"))
             if "overbrace_count" in exp:

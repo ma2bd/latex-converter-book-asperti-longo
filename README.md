@@ -186,15 +186,16 @@ Verified against `inputs/book.pdf` (SHA-256 `24d6d859...8baf0`):
 | Source glyph disposition accounting | `590,443 / 590,443` accounted (`545,316` emitted, `2,997` combined, `42,130` intentionally excluded; **`0` pending, `0` unresolved**) |
 | Document structure | Front matter, Parts I–II, `12` chapters, `62` sections, `410` theorem-like environments, `116` proofs, `165` bibliography entries, `108` inference rules, `2` multi-column tables |
 | Semantic vector diagrams (`tikz-cd`) | `11 / 11` reconstructed |
-| Raster diagram local vector fallbacks | `130 / 130` emitted and reported separately (not counted as semantic reconstructions) |
+| Semantic 1-bit raster diagrams (`tikz-cd`) | `129 / 130` reconstructed deterministically from QuickDraw 72-dpi bitmaps |
+| Diagram local vector fallbacks | `1 / 130` (textless 3-line fan on source p. 239; reported separately) |
 | Representative benchmark | `20 / 20` pages passed |
-| LaTeX compilation (2-pass `pdflatex`) | Exit `0`, `253` pages, `0` errors, `0` missing characters, `0` undefined references |
-| Byte-for-byte determinism | `identical=True` across all `148` generated `.tex` and `.pdf` fallback files |
+| LaTeX compilation (2-pass `pdflatex`) | Exit `0`, `240` pages, `0` errors, `0` missing characters, `0` undefined references |
+| Byte-for-byte determinism | `identical=True` across all `19` generated files |
 | Synthetic test suite (`pytest`) | `6 / 6` passed |
 
 ## Known Limitations
 
-- **130 embedded 1-bit raster diagrams (81 pages)**: In the 1991 Word 5.1 source PDF, these figures are 72-dpi monochrome bitmaps containing no PDF text glyphs or vector paths. Rather than performing unverified OCR or inventing mathematical content, the pipeline traces each bitmap deterministically into a crisp local vector PDF fallback (`build/latex/diagrams/fallback_*.pdf`), annotates each insertion with `% DIAGRAM FALLBACK`, and reports every fallback separately from semantic `tikz-cd` reconstructions.
-- **Dense inline notation edge cases**: Certain dense inline expressions (such as BNF grammars or single-letter variables inside prose) may occasionally segment inline math spans slightly differently from hand-authored LaTeX while preserving source content.
+- **1 non-commutative raster figure (source p. 239)**: A textless 3-line fan figure with no labeled nodes or arrows is emitted as a deterministic local vector PDF fallback (`diagrams/fallback_p239_i01.pdf`) and reported separately from semantic `tikz-cd` reconstructions.
+- **Dense raster diagrams & inline notation edge cases**: A few very dense 72-dpi multi-arrow diagrams (e.g., complex cone/colimit diagrams with overlapping labels) or dense inline expressions may benefit from targeted geometric refinements while remaining editable `tikz-cd` / LaTeX source.
 
 See [docs/technical_report.md](docs/technical_report.md) and [docs/progress_log.md](docs/progress_log.md) for full technical details.

@@ -43,6 +43,7 @@ class ChapterDoc:
     theorem_count: int = 0
     proof_count: int = 0
     vector_diagram_count: int = 0
+    raster_diagram_count: int = 0
     fallback_diagram_count: int = 0
     inference_rule_count: int = 0
     table_count: int = 0
@@ -228,7 +229,8 @@ def _render_blocks_to_latex(
 
         if blk.kind == "list_item":
             marker = str(blk.meta.get("marker", "-"))
-            desired_list = "itemize" if marker in ("-", "–", "•") else "enumerate"
+            is_bullet = marker in ("-", "–", "•")
+            desired_list = "itemize" if is_bullet else "enumerate"
             # If we are inside bookformal and encounter an upright non-italic list item, keep inside only if italic
             if open_env == "bookformal" and not blk.is_italic_body:
                 close_env()
@@ -242,7 +244,11 @@ def _render_blocks_to_latex(
             item_body = blk.latex
             if item_body.startswith("["):
                 item_body = "{}" + item_body
-            out.append(f"  \\item {item_body}")
+            # Preserve exact original non-arabic markers (e.g., `ia.`, `ib.`, `ii.`, `i.`, `(1)`, `a.`)
+            if not is_bullet and not re.match(r"^\d+\.$", marker):
+                out.append(f"  \\item[{marker}] {item_body}")
+            else:
+                out.append(f"  \\item {item_body}")
             if blk.has_qed and open_env == "proof":
                 close_env()
             continue
@@ -273,6 +279,16 @@ def _render_blocks_to_latex(
             chapter.vector_diagram_count += 1
             if blk.diagram is not None:
                 out.append(f"% Reconstructed vector diagram {blk.diagram.diagram_id} (source p. {blk.page})")
+            out.append(blk.latex)
+            out.append("")
+            continue
+
+        if blk.kind == "raster_diagram" and blk.image is not None:
+            close_list()
+            chapter.raster_diagram_count += 1
+            out.append(
+                f"% Reconstructed 1-bit raster diagram {blk.image.image_id} -> tikz-cd (source p. {blk.page})"
+            )
             out.append(blk.latex)
             out.append("")
             continue
