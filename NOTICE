@@ -1,0 +1,12 @@
+NOTICE
+
+This repository distributes original open-source conversion software only.
+It does NOT contain or redistribute the book "Categories, Types, and Structures:
+An Introduction to Category Theory for the Working Computer Scientist" by
+Andrea Asperti and Giuseppe Longo (MIT Press, 1991), nor any extracted text,
+reconstructed LaTeX chapters, rendered pages, or compiled output derived from it.
+
+Users must supply or download the original PDF separately. The MIT license in
+LICENSE applies solely to the conversion software in this repository and does
+not grant any copyright license or redistribution rights for the source book
+or any output generated from it.

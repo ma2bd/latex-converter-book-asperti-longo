@@ -1,0 +1,892 @@
+"""Deterministic mathematical AST parser operating on VisualLines and glyph geometry."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+from pdf2latex.fonts import MappedKind, map_glyph
+from pdf2latex.geometry import LineGlyph, OverbraceRegion, ScriptRole, VisualLine
+from pdf2latex.mathematics.ast import (
+    IdentifierNode,
+    InferenceRuleNode,
+    InlineMathNode,
+    MathNode,
+    OverbraceNode,
+    ScriptNode,
+    SequenceNode,
+    SymbolNode,
+    TextSegment,
+    UnderlineNode,
+)
+from pdf2latex.model import Disposition, Glyph
+from pdf2latex.profile import BookProfile
+
+_COMMON_SHORT_ENGLISH = {
+    "a", "A", "I", "an", "as", "at", "be", "by", "do", "go", "if", "in", "is",
+    "it", "no", "of", "on", "or", "so", "to", "up", "us", "we",
+    "If", "In", "Is", "It", "No", "Of", "On", "Or", "So", "To", "We", "By", "As", "At", "An",
+    "all", "and", "any", "are", "but", "can", "for", "has", "its", "let", "may", "not",
+    "now", "one", "our", "out", "put", "say", "see", "set", "the", "two", "use", "via", "way", "who",
+    "All", "And", "Any", "But", "For", "Let", "May", "Not", "Now", "One", "Our", "See", "Set", "The", "Two",
+    "iff", "i.e.", "e.g.", "cf.", "etc.", "w.r.t.", "p.o.set", "p.o.sets", "l.u.b.", "g.l.b.",
+    "n.f.", "c.p.o.", "c.p.o.'s", "l.h.s.", "r.h.s.",
+}
+
+_MATH_IDENTIFIERS = {
+    "id", "Id", "dom", "cod", "Ob", "Mor", "Hom", "eval", "fst", "snd", "cur", "app",
+    "proj", "sup", "inf", "min", "max", "div", "nil", "cons", "push", "swap", "ex",
+    "nf", "FV", "Tp", "Term", "DOM", "COD", "COMP", "ID", "PROJ", "PR", "EN", "ER",
+    "assoc", "exch", "ins",
+}
+
+
+@dataclass
+class _Atom:
+    """Intermediate geometric token on a line before prose/math segmentation."""
+
+    kind: str  # "word", "math", "punct", "space", "qed"
+    x0: float
+    x1: float
+    text: str = ""
+    node: MathNode | None = None
+    bold: bool = False
+    italic: bool = False
+    underlined: bool = False
+    glyphs: list[Glyph] = field(default_factory=list)
+    force_math: bool = False
+    has_script: bool = False
+
+
+def _glyph_to_math_node(g: Glyph) -> MathNode | None:
+    m = map_glyph(g)
+    if m.kind == MappedKind.EXCLUDED_CONTROL:
+        g.mark(Disposition.EXCLUDED, m.reason)
+        return None
+    if m.kind == MappedKind.WHITESPACE:
+        g.mark(Disposition.EXCLUDED, "math_whitespace")
+        return None
+    if m.kind == MappedKind.QED:
+        g.mark(Disposition.EMITTED, "qed_marker")
+        return SymbolNode(r"\blacklozenge", kind="symbol", glyph_ids=[g.glyph_id])
+
+    g.mark(Disposition.EMITTED, "math_glyph")
+    if g.is_symbol or m.requires_math:
+        node: MathNode = SymbolNode(m.latex, kind=m.kind.value, glyph_ids=[g.glyph_id])
+    elif g.is_sans and g.char.isalnum():
+        node = IdentifierNode(g.char, style="sf", glyph_ids=[g.glyph_id])
+    elif g.is_bold and g.char.isalnum():
+        node = IdentifierNode(g.char, style="bf", glyph_ids=[g.glyph_id])
+    elif g.is_mono and g.char.isalnum():
+        node = IdentifierNode(g.char, style="tt", glyph_ids=[g.glyph_id])
+    else:
+        ch = g.char
+        if ch == "_":
+            node = SymbolNode(r"\_", kind="symbol", glyph_ids=[g.glyph_id])
+        elif ch in ("{", "}"):
+            node = SymbolNode("\\" + ch, kind="delimiter", glyph_ids=[g.glyph_id])
+        elif ch == "#":
+            node = SymbolNode(r"\#", kind="symbol", glyph_ids=[g.glyph_id])
+        elif ch == "%":
+            node = SymbolNode(r"\%", kind="symbol", glyph_ids=[g.glyph_id])
+        elif ch == "&":
+            node = SymbolNode(r"\&", kind="symbol", glyph_ids=[g.glyph_id])
+        elif ch == "$":
+            node = SymbolNode(r"\$", kind="symbol", glyph_ids=[g.glyph_id])
+        elif ch == "~":
+            node = SymbolNode(r"\sim", kind="operator", glyph_ids=[g.glyph_id])
+        elif ch == "^":
+            node = SymbolNode(r"\hat{}", kind="symbol", glyph_ids=[g.glyph_id])
+        elif ch == "\\":
+            node = SymbolNode(r"\setminus", kind="operator", glyph_ids=[g.glyph_id])
+        elif ord(ch) in (0x2013, 0x2014):
+            node = SymbolNode("-", kind="operator", glyph_ids=[g.glyph_id])
+        elif ord(ch) == 0x2026:
+            node = SymbolNode(r"\dots", kind="symbol", glyph_ids=[g.glyph_id])
+        elif ord(ch) in (0x2018, 0x2019):
+            node = SymbolNode("'", kind="symbol", glyph_ids=[g.glyph_id])
+        elif ord(ch) in (0x201C, 0x201D):
+            node = SymbolNode(r"\text{''}" if ord(ch) == 0x201D else r"\text{``}", kind="symbol", glyph_ids=[g.glyph_id])
+        elif ch.isalnum():
+            node = IdentifierNode(ch, style="normal", glyph_ids=[g.glyph_id])
+        else:
+            node = SymbolNode(ch, kind="symbol", glyph_ids=[g.glyph_id])
+    if g.underlined:
+        node = UnderlineNode(node)
+    return node
+
+
+def _build_math_sequence(glyphs: list[LineGlyph], profile: BookProfile) -> MathNode:
+    """Parse a slice of LineGlyphs in pure math mode into a structured MathNode."""
+    nodes: list[MathNode] = []
+    i = 0
+    n = len(glyphs)
+    while i < n:
+        lg = glyphs[i]
+        g = lg.glyph
+        m = map_glyph(g)
+
+        if m.kind == MappedKind.EXCLUDED_CONTROL:
+            g.mark(Disposition.EXCLUDED, m.reason)
+            i += 1
+            continue
+        if m.kind == MappedKind.WHITESPACE:
+            g.mark(Disposition.EXCLUDED, "math_whitespace")
+            i += 1
+            continue
+
+        # Multi-glyph operators: Apple PUA turnstile, ASCII |-, linear multimap —o
+        if m.kind == MappedKind.PUA_TURNSTILE_LEFT and i + 1 < n:
+            m2 = map_glyph(glyphs[i + 1].glyph)
+            if m2.kind == MappedKind.PUA_TURNSTILE_RIGHT:
+                g.mark(Disposition.COMBINED, "pua_turnstile")
+                glyphs[i + 1].glyph.mark(Disposition.COMBINED, "pua_turnstile")
+                nodes.append(SymbolNode(r"\vdash", kind="relation", glyph_ids=[g.glyph_id, glyphs[i + 1].glyph.glyph_id]))
+                i += 2
+                continue
+        if g.char == "|" and i + 1 < n and (
+            glyphs[i + 1].glyph.char in ("-", "\u2013", "\u2014", "\u2212")
+            or (glyphs[i + 1].glyph.char == "_" and glyphs[i + 1].role == ScriptRole.SUP)
+        ):
+            if glyphs[i + 1].glyph.bbox.x0 - g.bbox.x1 <= 5.0:
+                g.mark(Disposition.COMBINED, "ascii_turnstile")
+                glyphs[i + 1].glyph.mark(Disposition.COMBINED, "ascii_turnstile")
+                nodes.append(SymbolNode(r"\vdash", kind="relation", glyph_ids=[g.glyph_id, glyphs[i + 1].glyph.glyph_id]))
+                i += 2
+                continue
+        if g.char in ("\u2013", "\u2014") and i + 1 < n and glyphs[i + 1].glyph.char == "o":
+            if glyphs[i + 1].glyph.bbox.x0 - g.bbox.x1 <= 3.0:
+                g.mark(Disposition.COMBINED, "linear_multimap")
+                glyphs[i + 1].glyph.mark(Disposition.COMBINED, "linear_multimap")
+                nodes.append(SymbolNode(r"\multimap", kind="relation", glyph_ids=[g.glyph_id, glyphs[i + 1].glyph.glyph_id]))
+                i += 2
+                continue
+        # Linear implication in Word 5.1: 1-2 raised underscores `_` (or underlined `_`) followed by `o`
+        if g.char == "_" and (lg.role == ScriptRole.SUP or g.underlined):
+            j = i
+            us_glyphs: list[Glyph] = []
+            while j < n and glyphs[j].glyph.char == "_" and (glyphs[j].role == ScriptRole.SUP or glyphs[j].glyph.underlined) and len(us_glyphs) < 3:
+                us_glyphs.append(glyphs[j].glyph)
+                j += 1
+            if us_glyphs and j < n and glyphs[j].glyph.char == "o" and (glyphs[j].glyph.bbox.x0 - us_glyphs[-1].bbox.x1 <= 4.0):
+                all_mm = us_glyphs + [glyphs[j].glyph]
+                for x in all_mm:
+                    x.mark(Disposition.COMBINED, "linear_multimap")
+                nodes.append(SymbolNode(r"\multimap", kind="relation", glyph_ids=[x.glyph_id for x in all_mm]))
+                i = j + 1
+                continue
+
+        # Handle sub/superscripts attached to preceding base node
+        if lg.role in (ScriptRole.SUB, ScriptRole.SUP):
+            role = lg.role
+            run: list[LineGlyph] = []
+            while i < n and glyphs[i].role == role:
+                run.append(LineGlyph(glyph=glyphs[i].glyph, role=ScriptRole.MAIN, dy_from_baseline=0.0))
+                i += 1
+            script_expr = _build_math_sequence(run, profile)
+            if not nodes:
+                base: MathNode = SequenceNode([])
+                nodes.append(
+                    ScriptNode(
+                        base=base,
+                        sub=script_expr if role == ScriptRole.SUB else None,
+                        sup=script_expr if role == ScriptRole.SUP else None,
+                    )
+                )
+            elif isinstance(nodes[-1], ScriptNode):
+                if role == ScriptRole.SUB and nodes[-1].sub is None:
+                    nodes[-1].sub = script_expr
+                elif role == ScriptRole.SUP and nodes[-1].sup is None:
+                    nodes[-1].sup = script_expr
+                else:
+                    nodes[-1] = ScriptNode(
+                        base=nodes[-1],
+                        sub=script_expr if role == ScriptRole.SUB else None,
+                        sup=script_expr if role == ScriptRole.SUP else None,
+                    )
+            else:
+                nodes[-1] = ScriptNode(
+                    base=nodes[-1],
+                    sub=script_expr if role == ScriptRole.SUB else None,
+                    sup=script_expr if role == ScriptRole.SUP else None,
+                )
+            continue
+
+        # Collapse contiguous multi-letter alphabetic identifiers of same font/underline (e.g., Ob, id, Set, eval, DOM)
+        if not g.is_symbol and g.char.isalpha():
+            j = i
+            letters: list[Glyph] = []
+            while (
+                j < n
+                and glyphs[j].role == ScriptRole.MAIN
+                and not glyphs[j].glyph.is_symbol
+                and glyphs[j].glyph.char.isalpha()
+                and glyphs[j].glyph.is_bold == g.is_bold
+                and glyphs[j].glyph.is_sans == g.is_sans
+                and glyphs[j].glyph.underlined == g.underlined
+                and (not letters or glyphs[j].glyph.bbox.x0 - letters[-1].bbox.x1 <= 2.2)
+            ):
+                letters.append(glyphs[j].glyph)
+                j += 1
+            word = "".join(x.char for x in letters)
+            for x in letters:
+                x.mark(Disposition.EMITTED, "math_ident")
+            if g.is_sans and word in profile.sans_serif_math_tokens:
+                node: MathNode = IdentifierNode(word, style="sf", glyph_ids=[x.glyph_id for x in letters])
+            elif g.is_bold:
+                node = IdentifierNode(word, style="bf", glyph_ids=[x.glyph_id for x in letters])
+            elif len(word) >= 2 and (word in _MATH_IDENTIFIERS or word in _COMMON_SHORT_ENGLISH or len(word) >= 4):
+                node = IdentifierNode(word, style="rm", glyph_ids=[x.glyph_id for x in letters])
+            else:
+                node = IdentifierNode(word, style="normal", glyph_ids=[x.glyph_id for x in letters])
+            if g.underlined:
+                node = UnderlineNode(node)
+            nodes.append(node)
+            i = j
+            continue
+
+        # Collapse contiguous `...` or `. . .` into `\dots`
+        if g.char == "." and i + 2 < n:
+            # Check `...` or `. . .`
+            dots: list[int] = [i]
+            k = i + 1
+            while k < n and len(dots) < 3:
+                if glyphs[k].glyph.char == " ":
+                    k += 1
+                elif glyphs[k].glyph.char == "." and glyphs[k].role == ScriptRole.MAIN:
+                    dots.append(k)
+                    k += 1
+                else:
+                    break
+            if len(dots) == 3:
+                gids = []
+                for idx in range(i, dots[-1] + 1):
+                    glyphs[idx].glyph.mark(Disposition.COMBINED, "math_ellipsis")
+                    gids.append(glyphs[idx].glyph.glyph_id)
+                nodes.append(SymbolNode(r"\dots", kind="symbol", glyph_ids=gids))
+                i = dots[-1] + 1
+                continue
+
+        # Collapse contiguous underlined main glyphs of same kind? Individual nodes already handle UnderlineNode.
+        nd = _glyph_to_math_node(g)
+        if nd is not None:
+            # Handle trailing `°` (U+00B0) as superscript `^\circ` when it's unary lifting (e.g. a°, e°, _°)
+            # i.e. preceded by identifier/underscore and NOT followed by an operand (followed by space, punct, colon, rparen, end)
+            if g.codepoint == 0x00B0 and nodes:
+                nxt_nonspace = None
+                for k in range(i + 1, n):
+                    if glyphs[k].glyph.char.strip():
+                        nxt_nonspace = glyphs[k].glyph
+                        break
+                is_lifting = (
+                    nxt_nonspace is None
+                    or nxt_nonspace.char in (",", ".", ";", ":", ")", "]", "}", "=", "\u2192")
+                )
+                if is_lifting and not isinstance(nodes[-1], SymbolNode):
+                    nodes[-1] = ScriptNode(base=nodes[-1], sup=nd)
+                    i += 1
+                    continue
+            nodes.append(nd)
+        i += 1
+
+    # Merge adjacent UnderlineNode items so `\underline{A}\underline{B}` becomes `\underline{AB}`
+    merged: list[MathNode] = []
+    for nd in nodes:
+        if isinstance(nd, UnderlineNode) and merged and isinstance(merged[-1], UnderlineNode):
+            prev_body = merged[-1].body
+            if isinstance(prev_body, SequenceNode):
+                prev_body.items.append(nd.body)
+            else:
+                merged[-1] = UnderlineNode(SequenceNode([prev_body, nd.body]))
+        else:
+            merged.append(nd)
+
+    return merged[0] if len(merged) == 1 else SequenceNode(merged)
+
+
+def parse_display_math_line(
+    line: VisualLine,
+    profile: BookProfile,
+    overbraces: list[OverbraceRegion] | None = None,
+    overbrace_labels: dict[int, MathNode] | None = None,
+) -> MathNode:
+    """Parse an entire VisualLine as a displayed mathematical expression, supporting overbraces."""
+    if not overbraces:
+        return _build_math_sequence(line.items, profile)
+
+    # Split line.items into segments inside vs outside each OverbraceRegion
+    sorted_obs = sorted(overbraces, key=lambda o: o.span_x0)
+    nodes: list[MathNode] = []
+    cursor = 0
+    items = line.items
+    for ob_idx, ob in enumerate(sorted_obs):
+        before: list[LineGlyph] = []
+        inside: list[LineGlyph] = []
+        while cursor < len(items) and items[cursor].glyph.bbox.cx < ob.span_x0 - 2.0:
+            before.append(items[cursor])
+            cursor += 1
+        while cursor < len(items) and items[cursor].glyph.bbox.cx <= ob.span_x1 + 2.0:
+            inside.append(items[cursor])
+            cursor += 1
+        if before:
+            nodes.append(_build_math_sequence(before, profile))
+        if inside:
+            body = _build_math_sequence(inside, profile)
+            lbl = overbrace_labels.get(ob_idx) if overbrace_labels else None
+            nodes.append(OverbraceNode(body=body, label=lbl))
+    if cursor < len(items):
+        nodes.append(_build_math_sequence(items[cursor:], profile))
+    return nodes[0] if len(nodes) == 1 else SequenceNode(nodes)
+
+
+def parse_inference_rule_block(
+    premise_slices: list[list[LineGlyph]],
+    conclusion_slice: list[LineGlyph],
+    profile: BookProfile,
+    name_text: str | None = None,
+    side_text: str | None = None,
+) -> InferenceRuleNode:
+    """Build a structured InferenceRuleNode from premise and conclusion glyph slices."""
+    premises = [_build_math_sequence(sl, profile) for sl in premise_slices if sl]
+    conclusion = _build_math_sequence(conclusion_slice, profile) if conclusion_slice else SequenceNode([])
+    return InferenceRuleNode(
+        premises=premises,
+        conclusion=conclusion,
+        name=name_text.strip() if name_text else None,
+        side_condition=side_text.strip() if side_text else None,
+    )
+
+
+def _tokenize_mixed_line(line: VisualLine, profile: BookProfile) -> list[_Atom]:
+    """Tokenize a mixed prose/math VisualLine into geometric _Atom units."""
+    items = line.items
+    n = len(items)
+    atoms: list[_Atom] = []
+    i = 0
+
+    while i < n:
+        lg = items[i]
+        g = lg.glyph
+        m = map_glyph(g)
+
+        if m.kind == MappedKind.EXCLUDED_CONTROL:
+            g.mark(Disposition.EXCLUDED, m.reason)
+            i += 1
+            continue
+
+        if m.kind == MappedKind.WHITESPACE:
+            # Collapse contiguous whitespace into a single space atom
+            j = i
+            ws: list[Glyph] = []
+            while j < n and map_glyph(items[j].glyph).kind == MappedKind.WHITESPACE:
+                ws.append(items[j].glyph)
+                j += 1
+            atoms.append(
+                _Atom(
+                    kind="space",
+                    x0=ws[0].bbox.x0,
+                    x1=ws[-1].bbox.x1,
+                    text=" ",
+                    glyphs=ws,
+                )
+            )
+            i = j
+            continue
+
+        if m.kind == MappedKind.QED:
+            atoms.append(
+                _Atom(
+                    kind="qed",
+                    x0=g.bbox.x0,
+                    x1=g.bbox.x1,
+                    text="",
+                    glyphs=[g],
+                )
+            )
+            i += 1
+            continue
+
+        # Multi-glyph math operators: Apple PUA turnstile, ASCII |-, linear multimap —o
+        if m.kind == MappedKind.PUA_TURNSTILE_LEFT and i + 1 < n and map_glyph(items[i + 1].glyph).kind == MappedKind.PUA_TURNSTILE_RIGHT:
+            g2 = items[i + 1].glyph
+            g.mark(Disposition.COMBINED, "pua_turnstile")
+            g2.mark(Disposition.COMBINED, "pua_turnstile")
+            atoms.append(
+                _Atom(
+                    kind="math",
+                    x0=g.bbox.x0,
+                    x1=g2.bbox.x1,
+                    node=SymbolNode(r"\vdash", kind="relation", glyph_ids=[g.glyph_id, g2.glyph_id]),
+                    glyphs=[g, g2],
+                    force_math=True,
+                )
+            )
+            i += 2
+            continue
+
+        if g.char == "|" and i + 1 < n and (
+            items[i + 1].glyph.char in ("-", "\u2013", "\u2014", "\u2212")
+            or (items[i + 1].glyph.char == "_" and items[i + 1].role == ScriptRole.SUP)
+        ):
+            g2 = items[i + 1].glyph
+            if g2.bbox.x0 - g.bbox.x1 <= 5.0:
+                g.mark(Disposition.COMBINED, "ascii_turnstile")
+                g2.mark(Disposition.COMBINED, "ascii_turnstile")
+                # Check for immediate subscript on turnstile (e.g. |-_i)
+                j = i + 2
+                node: MathNode = SymbolNode(r"\vdash", kind="relation", glyph_ids=[g.glyph_id, g2.glyph_id])
+                used = [g, g2]
+                if j < n and items[j].role in (ScriptRole.SUB, ScriptRole.SUP):
+                    role = items[j].role
+                    srun = []
+                    while j < n and items[j].role == role:
+                        srun.append(LineGlyph(items[j].glyph, ScriptRole.MAIN, 0.0))
+                        used.append(items[j].glyph)
+                        j += 1
+                    snode = _build_math_sequence(srun, profile)
+                    node = ScriptNode(
+                        base=node,
+                        sub=snode if role == ScriptRole.SUB else None,
+                        sup=snode if role == ScriptRole.SUP else None,
+                    )
+                atoms.append(
+                    _Atom(
+                        kind="math",
+                        x0=used[0].bbox.x0,
+                        x1=used[-1].bbox.x1,
+                        node=node,
+                        glyphs=used,
+                        force_math=True,
+                    )
+                )
+                i = j
+                continue
+
+        if g.char in ("\u2013", "\u2014") and i + 1 < n and items[i + 1].glyph.char == "o":
+            g2 = items[i + 1].glyph
+            nxt = items[i + 2].glyph if i + 2 < n else None
+            if g2.bbox.x0 - g.bbox.x1 <= 3.0 and (nxt is None or not nxt.char.islower()):
+                g.mark(Disposition.COMBINED, "linear_multimap")
+                g2.mark(Disposition.COMBINED, "linear_multimap")
+                atoms.append(
+                    _Atom(
+                        kind="math",
+                        x0=g.bbox.x0,
+                        x1=g2.bbox.x1,
+                        node=SymbolNode(r"\multimap", kind="relation", glyph_ids=[g.glyph_id, g2.glyph_id]),
+                        glyphs=[g, g2],
+                        force_math=True,
+                    )
+                )
+                i += 2
+                continue
+
+        # Linear implication in mixed lines: 1-2 raised/underlined `_` followed by `o`
+        if g.char == "_" and (lg.role == ScriptRole.SUP or g.underlined):
+            j = i
+            us_glyphs: list[Glyph] = []
+            while j < n and items[j].glyph.char == "_" and (items[j].role == ScriptRole.SUP or items[j].glyph.underlined) and len(us_glyphs) < 3:
+                us_glyphs.append(items[j].glyph)
+                j += 1
+            if us_glyphs and j < n and items[j].glyph.char == "o" and (items[j].glyph.bbox.x0 - us_glyphs[-1].bbox.x1 <= 4.0):
+                all_mm = us_glyphs + [items[j].glyph]
+                for x in all_mm:
+                    x.mark(Disposition.COMBINED, "linear_multimap")
+                atoms.append(
+                    _Atom(
+                        kind="math",
+                        x0=all_mm[0].bbox.x0,
+                        x1=all_mm[-1].bbox.x1,
+                        node=SymbolNode(r"\multimap", kind="relation", glyph_ids=[x.glyph_id for x in all_mm]),
+                        glyphs=all_mm,
+                        force_math=True,
+                    )
+                )
+                i = j + 1
+                continue
+
+        # Symbol font or MacRoman ring / dagger -> math token (plus any attached scripts!)
+        if g.is_symbol or m.requires_math or lg.role != ScriptRole.MAIN:
+            # Grab this glyph + any immediately following script glyphs
+            j = i + 1
+            sub_slice = [lg]
+            while j < n and items[j].role in (ScriptRole.SUB, ScriptRole.SUP):
+                sub_slice.append(items[j])
+                j += 1
+            node = _build_math_sequence(sub_slice, profile)
+            atoms.append(
+                _Atom(
+                    kind="math",
+                    x0=sub_slice[0].glyph.bbox.x0,
+                    x1=sub_slice[-1].glyph.bbox.x1,
+                    node=node,
+                    glyphs=[x.glyph for x in sub_slice],
+                    force_math=True,
+                    has_script=any(x.role != ScriptRole.MAIN for x in sub_slice),
+                )
+            )
+            i = j
+            continue
+
+        # Ordinary word / number / alphanumeric run (same bold/italic/sans/underline)
+        if g.char.isalnum():
+            j = i
+            run_lg: list[LineGlyph] = []
+            while (
+                j < n
+                and items[j].role == ScriptRole.MAIN
+                and not items[j].glyph.is_symbol
+                and not map_glyph(items[j].glyph).requires_math
+                and items[j].glyph.char.isalnum()
+                and items[j].glyph.is_bold == g.is_bold
+                and items[j].glyph.is_italic == g.is_italic
+                and items[j].glyph.is_sans == g.is_sans
+                and items[j].glyph.underlined == g.underlined
+                and (not run_lg or items[j].glyph.bbox.x0 - run_lg[-1].glyph.bbox.x1 <= 2.5)
+            ):
+                run_lg.append(items[j])
+                j += 1
+            # Check for immediately attached scripts (sub/sup) or prime (`'` after 1-2 char identifier)
+            scripts: list[LineGlyph] = []
+            while j < n and items[j].role in (ScriptRole.SUB, ScriptRole.SUP):
+                scripts.append(items[j])
+                j += 1
+            word = "".join(x.glyph.char for x in run_lg)
+            has_prime = False
+            if (
+                not scripts
+                and len(word) <= 3
+                and j < n
+                and items[j].role == ScriptRole.MAIN
+                and items[j].glyph.char in ("'", "\u2019")
+                and (j + 1 >= n or not items[j + 1].glyph.char.isalpha())
+                and word not in _COMMON_SHORT_ENGLISH
+            ):
+                # Prime on short math identifier like f', a', S', c'
+                scripts.append(items[j])
+                j += 1
+                has_prime = True
+
+            # Decide if forced math: scripts, prime, sans-serif constant, or underlined short identifier
+            is_sans_const = g.is_sans and g.size <= 13.0 and word in profile.sans_serif_math_tokens
+            is_ul_math = g.underlined and len(word) <= 4 and word.lower() not in ("if", "then", "else", "and", "or")
+            if scripts or is_sans_const or is_ul_math:
+                all_lg = run_lg + scripts
+                node = _build_math_sequence(all_lg, profile)
+                atoms.append(
+                    _Atom(
+                        kind="math",
+                        x0=all_lg[0].glyph.bbox.x0,
+                        x1=all_lg[-1].glyph.bbox.x1,
+                        text=word,
+                        node=node,
+                        bold=g.is_bold,
+                        italic=g.is_italic,
+                        underlined=g.underlined,
+                        glyphs=[x.glyph for x in all_lg],
+                        force_math=True,
+                        has_script=bool(scripts) or has_prime,
+                    )
+                )
+            else:
+                atoms.append(
+                    _Atom(
+                        kind="word",
+                        x0=run_lg[0].glyph.bbox.x0,
+                        x1=run_lg[-1].glyph.bbox.x1,
+                        text=word,
+                        bold=g.is_bold,
+                        italic=g.is_italic,
+                        underlined=g.underlined,
+                        glyphs=[x.glyph for x in run_lg],
+                    )
+                )
+            i = j
+            continue
+
+        # Punctuation / math operator char (`=`, `+`, `<`, `>`, `:`, `(`, `)`, `[`, `]`, `,`, `.`, `_`, `~`, etc.)
+        j = i + 1
+        scripts_p: list[LineGlyph] = []
+        while j < n and items[j].role in (ScriptRole.SUB, ScriptRole.SUP):
+            scripts_p.append(items[j])
+            j += 1
+        if scripts_p or g.char in ("=", "+", "<", ">", "~", "_", "\\"):
+            all_lg = [lg] + scripts_p
+            node = _build_math_sequence(all_lg, profile)
+            atoms.append(
+                _Atom(
+                    kind="math",
+                    x0=all_lg[0].glyph.bbox.x0,
+                    x1=all_lg[-1].glyph.bbox.x1,
+                    text=g.char,
+                    node=node,
+                    glyphs=[x.glyph for x in all_lg],
+                    force_math=True,
+                    has_script=bool(scripts_p),
+                )
+            )
+        else:
+            atoms.append(
+                _Atom(
+                    kind="punct",
+                    x0=g.bbox.x0,
+                    x1=g.bbox.x1,
+                    text=g.char,
+                    bold=g.is_bold,
+                    italic=g.is_italic,
+                    underlined=g.underlined,
+                    glyphs=[g],
+                )
+            )
+        i = j
+
+    return atoms
+
+
+def _is_math_candidate_word(atom: _Atom, prev_a: _Atom | None, next_a: _Atom | None, profile: BookProfile) -> bool:
+    """Decide if a non-forced word atom should join an adjacent math expression."""
+    w = atom.text
+    if atom.force_math:
+        return True
+    if not w:
+        return False
+
+    # Bold category name like C, D, Set, EN when adjacent to math or brackets
+    if atom.bold and w in profile.bold_category_tokens:
+        if (prev_a and prev_a.force_math) or (next_a and next_a.force_math):
+            return True
+        if next_a and next_a.text in ("[", ":", "(", ","):
+            return True
+        if len(w) == 1 and w.isupper():
+            # Single bold capital category variable (e.g., "a category C")
+            return True
+
+    # Single-letter math variable
+    if len(w) == 1 and w.isalpha():
+        if w in ("a", "A", "I"):
+            # "a", "A", "I" are math only when adjacent to math symbols/operators/delimiters
+            # OR isolated with wide Word math spacing (`gap >= 5.0pt`) on both sides!
+            if (prev_a and prev_a.force_math) or (next_a and next_a.force_math):
+                return True
+            if next_a and next_a.text in (":", ",", ")", "]", "}", "'"):
+                if prev_a is None or prev_a.text in ("(", "[", "{", ",", " "):
+                    # Only if not "a," in prose (rare) or next is ":"
+                    if next_a.text in (":", ")", "]", "}"):
+                        return True
+            return False
+        # Any other single letter (b, c, d, f, g, h, m, n, p, q, r, s, t, x, y, z, B..Z)
+        return True
+
+    # Pure digits adjacent to math
+    if w.isdigit():
+        if (prev_a and prev_a.force_math) or (next_a and next_a.force_math):
+            return True
+        return False
+
+    # Known short math identifiers (`id`, `dom`, `cod`, `fst`, `snd`, `eval`, `Ob`, `Mor`, etc.)
+    if w in _MATH_IDENTIFIERS:
+        if (prev_a and prev_a.force_math) or (next_a and next_a.force_math):
+            return True
+        if next_a and next_a.text in ("(", "[", ":"):
+            return True
+
+    return False
+
+
+def parse_mixed_line(
+    line: VisualLine,
+    profile: BookProfile,
+) -> tuple[list[TextSegment | InlineMathNode], bool]:
+    """Parse a prose/mixed VisualLine into TextSegments and InlineMathNodes, returning (segments, has_qed)."""
+    atoms = _tokenize_mixed_line(line, profile)
+    has_qed = any(a.kind == "qed" for a in atoms)
+    for a in atoms:
+        if a.kind == "qed":
+            for g in a.glyphs:
+                g.mark(Disposition.EMITTED, "qed_marker")
+    atoms = [a for a in atoms if a.kind != "qed"]
+    if not atoms:
+        return [], has_qed
+
+    # Mark each non-space atom as math vs prose using local neighborhood propagation
+    is_math = [a.force_math for a in atoms]
+
+    def prev_nonspace(idx: int) -> _Atom | None:
+        k = idx - 1
+        while k >= 0 and atoms[k].kind == "space":
+            k -= 1
+        return atoms[k] if k >= 0 else None
+
+    def next_nonspace(idx: int) -> _Atom | None:
+        k = idx + 1
+        while k < len(atoms) and atoms[k].kind == "space":
+            k += 1
+        return atoms[k] if k < len(atoms) else None
+
+    # First pass: classify words
+    for idx, a in enumerate(atoms):
+        if a.kind == "word" and not is_math[idx]:
+            pn = prev_nonspace(idx)
+            nn = next_nonspace(idx)
+            # Check wide math gap around single letter `a`
+            if a.text in ("a", "A", "I"):
+                left_gap = (a.x0 - atoms[idx - 1].x0) if idx > 0 and atoms[idx - 1].kind == "space" else 0.0
+                right_gap = (atoms[idx + 1].x1 - a.x1) if idx + 1 < len(atoms) and atoms[idx + 1].kind == "space" else 0.0
+                if left_gap >= 5.2 and right_gap >= 5.2 and a.text == "a":
+                    # Only if preceded by typical math introducer like "object  a  in", "pair  a, b"
+                    if pn and pn.text.lower() in ("object", "objects", "morphism", "element", "arrow", "set", "each", "all", "for", "of", "in"):
+                        is_math[idx] = True
+                        continue
+            if _is_math_candidate_word(a, pn, nn, profile):
+                is_math[idx] = True
+
+    # Second pass: attach math punctuation (`(`, `)`, `[`, `]`, `{`, `}`, `:`, `,`, `;`, `'`, `/`, `-`, `!`, `*`, `|`)
+    # when adjacent to math atoms
+    _MATH_PUNCT = set("()[]{}:,;'-/!*|")
+    for _pass in range(2):
+        for idx, a in enumerate(atoms):
+            if a.kind == "punct" and a.text in _MATH_PUNCT:
+                # Find indices of prev/next non-space
+                p_idx = idx - 1
+                while p_idx >= 0 and atoms[p_idx].kind == "space":
+                    p_idx -= 1
+                n_idx = idx + 1
+                while n_idx < len(atoms) and atoms[n_idx].kind == "space":
+                    n_idx += 1
+                p_math = p_idx >= 0 and is_math[p_idx]
+                n_math = n_idx < len(atoms) and is_math[n_idx]
+
+                if a.text in ("(", "[", "{"):
+                    if n_math:
+                        is_math[idx] = True
+                elif a.text in (")", "]", "}"):
+                    if p_math:
+                        is_math[idx] = True
+                elif a.text in (":", ",", ";", "/", "-", "*", "|"):
+                    if p_math and n_math:
+                        is_math[idx] = True
+                    elif a.text == ":" and p_math and n_idx < len(atoms) and atoms[n_idx].kind in ("word", "math"):
+                        # e.g. `f: a -> b` where `f` is math and `:` immediately follows
+                        if atoms[idx].x0 - atoms[p_idx].x1 <= 2.5 and n_math:
+                            is_math[idx] = True
+                elif a.text in ("'", "!"):
+                    if p_math or n_math:
+                        is_math[idx] = True
+
+        # Re-check single-letter `a`, `A`, `I` or digits now adjacent to newly marked math punctuation (e.g. `(a, b)`)
+        for idx, a in enumerate(atoms):
+            if a.kind == "word" and not is_math[idx] and (len(a.text) == 1 or a.text.isdigit() or a.text in _MATH_IDENTIFIERS):
+                p_idx = idx - 1
+                while p_idx >= 0 and atoms[p_idx].kind == "space":
+                    p_idx -= 1
+                n_idx = idx + 1
+                while n_idx < len(atoms) and atoms[n_idx].kind == "space":
+                    n_idx += 1
+                if (p_idx >= 0 and is_math[p_idx]) and (n_idx < len(atoms) and is_math[n_idx]):
+                    if a.text not in ("is", "in", "of", "to", "or", "if", "as", "by", "on", "be", "an", "at"):
+                        is_math[idx] = True
+
+    # Bridge single spaces between two math atoms into the same math span (if gap isn't huge tab gap)
+    for idx, a in enumerate(atoms):
+        if a.kind == "space":
+            if idx > 0 and idx + 1 < len(atoms) and is_math[idx - 1] and is_math[idx + 1]:
+                if a.x1 - a.x0 <= 18.0:
+                    is_math[idx] = True
+
+    # Ensure balanced parentheses/brackets/braces inside each math span!
+    # If a math span starts with unbalanced `)` or ends with unbalanced `(`, push that punct back to prose.
+    i = 0
+    while i < len(atoms):
+        if not is_math[i]:
+            i += 1
+            continue
+        j = i
+        while j < len(atoms) and is_math[j]:
+            j += 1
+        # Check balance of () and [] inside [i, j) across ALL glyphs in the math span
+        # (including delimiters attached to scripts like `[<x>M]_{\xi}`)
+        for open_c, close_c in (("(", ")"), ("[", "]")):
+            bal = 0
+            for k in range(i, j):
+                for gg in atoms[k].glyphs:
+                    if gg.char == open_c:
+                        bal += 1
+                    elif gg.char == close_c:
+                        bal -= 1
+            if bal > 0 and atoms[i].kind == "punct" and atoms[i].text == open_c:
+                is_math[i] = False
+            elif bal < 0 and atoms[j - 1].kind == "punct" and atoms[j - 1].text == close_c:
+                is_math[j - 1] = False
+        i = j
+
+    # Convert contiguous runs into TextSegment or InlineMathNode
+    segments: list[TextSegment | InlineMathNode] = []
+    i = 0
+    while i < len(atoms):
+        if is_math[i]:
+            j = i
+            math_nodes: list[MathNode] = []
+            while j < len(atoms) and is_math[j]:
+                a = atoms[j]
+                if a.kind == "space":
+                    for g in a.glyphs:
+                        g.mark(Disposition.EXCLUDED, "math_inline_space")
+                elif a.node is not None:
+                    math_nodes.append(a.node)
+                else:
+                    # Convert word/punct atom into MathNode
+                    lgs = [LineGlyph(g, ScriptRole.MAIN, 0.0) for g in a.glyphs]
+                    math_nodes.append(_build_math_sequence(lgs, profile))
+                j += 1
+            if math_nodes:
+                expr = math_nodes[0] if len(math_nodes) == 1 else SequenceNode(math_nodes)
+                segments.append(InlineMathNode(expr=expr))
+            i = j
+        else:
+            a = atoms[i]
+            if a.kind == "space":
+                for g in a.glyphs:
+                    g.mark(Disposition.EMITTED, "prose_space")
+                segments.append(TextSegment(text=" ", glyph_ids=[g.glyph_id for g in a.glyphs]))
+            else:
+                for g in a.glyphs:
+                    g.mark(Disposition.EMITTED, "prose_text")
+                segments.append(
+                    TextSegment(
+                        text=a.text,
+                        bold=a.bold,
+                        italic=a.italic,
+                        underlined=a.underlined,
+                        glyph_ids=[g.glyph_id for g in a.glyphs],
+                    )
+                )
+            i += 1
+
+    # Merge adjacent TextSegments with identical styling
+    merged: list[TextSegment | InlineMathNode] = []
+    for seg in segments:
+        if (
+            isinstance(seg, TextSegment)
+            and merged
+            and isinstance(merged[-1], TextSegment)
+            and (
+                seg.text == " "
+                or (
+                    merged[-1].bold == seg.bold
+                    and merged[-1].italic == seg.italic
+                    and merged[-1].underlined == seg.underlined
+                )
+            )
+        ):
+            if seg.text == " " and merged[-1].text.endswith(" "):
+                continue
+            merged[-1] = TextSegment(
+                text=merged[-1].text + seg.text,
+                bold=merged[-1].bold,
+                italic=merged[-1].italic,
+                underlined=merged[-1].underlined,
+                glyph_ids=merged[-1].glyph_ids + seg.glyph_ids,
+            )
+        else:
+            merged.append(seg)
+
+    return merged, has_qed

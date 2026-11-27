@@ -1,0 +1,45 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pdf2latex"
+version = "0.1.0"
+description = "Deterministic PDF-to-LaTeX reconstruction pipeline for Categories, Types, and Structures (Asperti & Longo, 1991)"
+readme = "README.md"
+requires-python = ">=3.11"
+license = {text = "MIT"}
+dependencies = [
+    "pymupdf>=1.24.0",
+    "pikepdf>=9.0.0",
+    "pdfplumber>=0.11.0",
+    "pdfminer.six>=20231228",
+    "fonttools>=4.53.0",
+    "pyyaml>=6.0.1",
+    "pillow>=10.4.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+    "reportlab>=4.2.0",
+    "ruff>=0.6.0",
+]
+
+[project.scripts]
+pdf2latex = "pdf2latex.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W"]
+ignore = ["E501"]

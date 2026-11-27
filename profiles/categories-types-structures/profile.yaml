@@ -1,0 +1,146 @@
+# Declarative book typography and layout profile for:
+# "Categories, Types, and Structures" (Asperti & Longo, MIT Press, 1991)
+
+book:
+  id: categories-types-structures
+  expected_sha256: "24d6d859415a9c155047f10b2a3750b9cac591831e2df42ff94ec43c5e58baf0"
+  total_pages: 300
+  pdf_page_offset: 7
+
+page_geometry:
+  width: 595.0
+  height: 842.0
+  header_y_max: 68.0
+  footer_y_min: 780.0
+  body_x_min: 50.0
+  body_x_max: 550.0
+
+typography:
+  body_font_size: 12.0
+  script_shift_threshold: 1.4      # pt baseline delta for sub/superscript
+  script_size_ratio: 0.88          # font size ratio threshold for smaller scripts
+  line_cluster_tolerance: 5.5      # max baseline delta to belong to same visual line
+  paragraph_gap_threshold: 20.5    # y-gap between baselines indicating new paragraph
+  indent_threshold: 14.0           # x-indent indicating paragraph or displayed block
+  display_indent_min: 80.0         # x0 threshold for centered/indented display math
+  underline_y_min_offset: 0.5      # underline sits below baseline by 0.5..5.5 pt
+  underline_y_max_offset: 5.5
+  underline_max_height: 1.5
+  underline_max_stroke_width: 1.5
+
+sections:
+  frontmatter_pages: [1, 7]
+  title_page: 1
+  intro_pages: [2, 4]
+  toc_pages: [5, 7]
+  part_starts:
+    - part_number: 1
+      pdf_page: 8
+    - part_number: 2
+      pdf_page: 173
+  bibliography_pages: [290, 300]
+
+theorem_keywords:
+  - Definition
+  - Proposition
+  - Lemma
+  - Theorem
+  - Corollary
+  - Remark
+  - Remarks
+  - Example
+  - Examples
+  - Exercise
+  - Exercises
+  - Fact
+  - Notation
+  - Conventions
+  - Observation
+
+sans_serif_math_tokens:
+  - T
+  - Th
+  - I
+  - S
+  - K
+  - R
+  - P
+
+bold_category_tokens:
+  - C
+  - D
+  - E
+  - K
+  - Set
+  - Cat
+  - Top
+  - Grp
+  - Rel
+  - EN
+  - PER
+  - Petri
+  - pC
+  - pSet
+  - pPo
+  - pCPO
+  - pEN
+  - ER
+  - Graph
+  - CoMon
+  - pcD
+  - ED
+  - Dom
+  - Alg
+  - Mon
+  - Pos
+  - CPO
+  - LFP
+  - Coh
+  - Pfn
+  - Fam
+  - Mod
+  - Pre
+  - Sh
+  - Z
+  - R
+  - N
+  - Ob
+  - Mor
+  - Id
+  - Term
+  - Type
+  - Prop
+  - Sets
+  - Vect
+  - Ab
+  - Ring
+  - Field
+  - Poset
+  - Lat
+  - Bool
+  - Heyt
+  - Scott
+  - Fil
+  - Lim
+  - Comb
+  - Appl
+  - Lam
+  - CCC
+  - LCCC
+  - PL
+  - M
+  - A
+  - B
+  - F
+  - G
+  - H
+  - L
+  - P
+  - Q
+  - S
+  - T
+  - U
+  - V
+  - W
+  - X
+  - Y

@@ -1,0 +1,155 @@
+# Representative benchmark specification for
+# "Categories, Types, and Structures" (Asperti & Longo, 1991)
+#
+# Stores only PDF page identifiers and structural/diagnostic expectations
+# (no copyrighted book text).
+
+book:
+  sha256: "24d6d859415a9c155047f10b2a3750b9cac591831e2df42ff94ec43c5e58baf0"
+  total_pages: 300
+  pdf_page_offset: 7  # pdf_page = printed_page + 7 for main matter
+
+benchmark_pages:
+  - pdf_page: 1
+    role: frontmatter_title
+    expectations:
+      has_title_block: true
+      has_header: false
+      has_footer_roman: true
+
+  - pdf_page: 2
+    role: frontmatter_introduction
+    expectations:
+      has_heading: true
+      min_paragraphs: 3
+
+  - pdf_page: 5
+    role: frontmatter_toc
+    expectations:
+      has_heading: true
+      is_toc: true
+
+  - pdf_page: 8
+    role: chapter_opening_and_definition
+    expectations:
+      chapter_number: 1
+      has_section: true
+      min_theorem_envs: 1
+      has_inline_math: true
+      has_composition_op: true
+
+  - pdf_page: 11
+    role: bitmap_diagram_and_definitions
+    expectations:
+      has_section: true
+      min_theorem_envs: 2
+      bitmap_diagram_count: 1
+      has_superscripts: true
+
+  - pdf_page: 14
+    role: proposition_proof_and_bitmap_diagrams
+    expectations:
+      min_theorem_envs: 1
+      has_proof: true
+      has_qed: true
+      bitmap_diagram_count: 3
+
+  - pdf_page: 21
+    role: subscripts_underlines_and_control_char
+    expectations:
+      min_theorem_envs: 1
+      has_subscripts: true
+      has_underlines: true
+      bitmap_diagram_count: 1
+      control_char_0x1f_count: 1
+
+  - pdf_page: 56
+    role: dense_underlines_and_display_equations
+    expectations:
+      has_underlines: true
+      min_underlines: 10
+      has_display_math: true
+
+  - pdf_page: 75
+    role: vector_commutative_diagrams_monads
+    expectations:
+      vector_diagram_count: 4
+      min_theorem_envs: 1
+      has_tikzcd: true
+
+  - pdf_page: 79
+    role: vector_commutative_diagrams_monoidal
+    expectations:
+      has_section: true
+      vector_diagram_count: 2
+      min_theorem_envs: 1
+      has_tikzcd: true
+
+  - pdf_page: 85
+    role: bezier_overbraces_and_petri_nets
+    expectations:
+      overbrace_count: 3
+      has_display_math: true
+
+  - pdf_page: 89
+    role: linear_logic_inference_rules
+    expectations:
+      min_inference_rules: 8
+      has_multimap: true
+      has_turnstile: true
+
+  - pdf_page: 91
+    role: vector_commutative_diagrams_star_autonomous
+    expectations:
+      vector_diagram_count: 2
+      min_theorem_envs: 2
+      has_tikzcd: true
+
+  - pdf_page: 106
+    role: apple_pua_floor_ceiling_and_multi_scripts
+    expectations:
+      has_floor_ceiling: true
+      has_subscripts: true
+      has_superscripts: true
+
+  - pdf_page: 163
+    role: internalization_nested_underlines
+    expectations:
+      has_section: true
+      min_theorem_envs: 3
+      min_underlines: 20
+
+  - pdf_page: 200
+    role: lambda_calculus_and_type_structures
+    expectations:
+      min_theorem_envs: 3
+      has_proof: true
+      has_qed: true
+      has_lambda: true
+
+  - pdf_page: 226
+    role: cam_transition_table
+    expectations:
+      min_tables: 1
+      has_lambda: true
+
+  - pdf_page: 237
+    role: vector_diagram_curved_arrowheads
+    expectations:
+      vector_diagram_count: 1
+      min_theorem_envs: 2
+      has_tikzcd: true
+
+  - pdf_page: 259
+    role: second_order_lambda_inference_rules
+    expectations:
+      has_section: true
+      min_inference_rules: 4
+      has_turnstile: true
+      has_lambda: true
+
+  - pdf_page: 295
+    role: bibliography_entries
+    expectations:
+      is_bibliography: true
+      min_bib_entries: 10

@@ -1,0 +1,1151 @@
+"""Deterministic page layout analyzer converting PageIR into typed LayoutBlocks in reading order."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from typing import Any
+
+from pdf2latex.diagrams import DiagramGraph, parse_vector_diagrams
+from pdf2latex.fonts import MappedKind, map_glyph
+from pdf2latex.geometry import (
+    LineGlyph,
+    OverbraceRegion,
+    RuleBar,
+    ScriptRole,
+    VisualLine,
+    build_visual_lines,
+    classify_page_primitives,
+)
+from pdf2latex.mathematics import (
+    InferenceRuleNode,
+    MathNode,
+    parse_display_math_line,
+    parse_inference_rule_block,
+    parse_mixed_line,
+    serialize_math_node,
+    serialize_mixed_segments,
+)
+from pdf2latex.model import BBox, Disposition, Glyph, PageIR, RasterImage
+from pdf2latex.profile import BookProfile
+
+_CHAPTER_RE = re.compile(r"^Chapter\s+(\d+)\s*$")
+_SUBSECTION_RE = re.compile(r"^(\d+\.\d+\.\d+)\.?\s+(.+)$")
+_SECTION_RE = re.compile(r"^(\d+\.\d+)\.?\s+(.+)$")
+_NUMBERED_THEOREM_RE = re.compile(
+    r"^(\d+\.\d+\.\d+)\.?\s+(Definition|Proposition|Lemma|Theorem|Corollary|Remark|Remarks|Example|Examples|Exercise|Exercises|Fact|Observation)\.?\s*(.*)$"
+)
+_UNNUMBERED_ENV_RE = re.compile(
+    r"^(Definition|Proposition|Lemma|Theorem|Corollary|Remark|Remarks|Example|Examples|Exercise|Exercises|Conventions|Notation|References|Note)\b[.:]?\s*(.*)$"
+)
+_PROOF_RE = re.compile(r"^Proof\.?\s*(.*)$")
+_LIST_ITEM_RE = re.compile(r"^([-–•]|\d+[.)]|i{1,3}v?[.)]|[a-d][.)]|\(\d+\))\s+(.+)$")
+_UNDERSCORE_RUN_RE = re.compile(r"_{4,}")
+
+
+@dataclass
+class LayoutBlock:
+    """Semantic layout block extracted from a single PDF page in vertical reading order."""
+
+    kind: str
+    page: int
+    y0: float
+    y1: float
+    bbox: BBox
+    latex: str = ""
+    raw_text: str = ""
+    meta: dict[str, Any] = field(default_factory=dict)
+    diagram: DiagramGraph | None = None
+    image: RasterImage | None = None
+    inference_rules: list[InferenceRuleNode] = field(default_factory=list)
+    table_rows: list[list[str]] = field(default_factory=list)
+    has_qed: bool = False
+    is_italic_body: bool = False
+
+
+@dataclass
+class PageLayout:
+    """Analyzed layout of a single PDF page."""
+
+    page_ir: PageIR
+    blocks: list[LayoutBlock] = field(default_factory=list)
+    vector_diagrams: list[DiagramGraph] = field(default_factory=list)
+    overbraces: list[OverbraceRegion] = field(default_factory=list)
+
+
+def _strip_header_footer(page_ir: PageIR, profile: BookProfile) -> list[Glyph]:
+    """Separate running header/footer glyphs from body glyphs, marking provenance explicitly."""
+    header_glyphs: list[Glyph] = []
+    footer_glyphs: list[Glyph] = []
+    body_glyphs: list[Glyph] = []
+
+    for g in page_ir.glyphs:
+        if g.disposition != Disposition.PENDING:
+            continue
+        if g.baseline_y <= profile.header_y_max and page_ir.page > 1:
+            header_glyphs.append(g)
+            g.mark(Disposition.EXCLUDED, "running_header")
+        elif g.baseline_y >= profile.footer_y_min:
+            footer_glyphs.append(g)
+            g.mark(Disposition.EXCLUDED, "running_footer")
+        else:
+            body_glyphs.append(g)
+
+    if header_glyphs:
+        header_glyphs.sort(key=lambda g: (g.baseline_y, g.origin_x))
+        page_ir.running_header = "".join(g.char for g in header_glyphs).strip()
+    if footer_glyphs:
+        footer_glyphs.sort(key=lambda g: (g.baseline_y, g.origin_x))
+        page_ir.printed_page_label = "".join(g.char for g in footer_glyphs).strip()
+
+    return body_glyphs
+
+
+_PROSE_STOPWORDS_IN_DISPLAY = {
+    "such", "that", "arrow", "arrows", "connective", "connectives", "unary", "binary",
+    "bynary", "where", "with", "when", "since", "from", "then", "this", "into", "have",
+    "been", "which", "every", "some", "there", "here", "linear", "negation",
+}
+
+
+def _is_display_math_line(line: VisualLine) -> bool:
+    """Heuristic (geometric + glyph-font based) to classify an indented pure-math display line."""
+    txt = line.stripped_text
+    if not txt:
+        return False
+    # Never classify bullet items or headings as display math
+    if _LIST_ITEM_RE.match(txt) or _CHAPTER_RE.match(txt) or _NUMBERED_THEOREM_RE.match(txt):
+        return False
+    if line.dominant_size >= 13.5:
+        return False
+    # Must be indented past normal left margin (~57pt) or clearly centered
+    if line.x0 < 85.0:
+        return False
+    # Exclude lines containing multi-letter English prose stopwords
+    words = [w for w in re.findall(r"[A-Za-z]+", txt) if len(w) >= 4]
+    if len(words) >= 5 or any(w.lower() in _PROSE_STOPWORDS_IN_DISPLAY for w in words):
+        return False
+    # Count math indicators (symbol glyphs, scripts, =, ->, : , <, >)
+    sym_cnt = sum(1 for it in line.items if it.glyph.is_symbol or it.role != ScriptRole.MAIN or it.glyph.codepoint == 0x02DA)
+    op_cnt = sum(1 for ch in txt if ch in "=<>+-:")
+    return (sym_cnt >= 1 or op_cnt >= 2) and len(words) <= 4
+
+
+def _extract_underscore_bars(line: VisualLine) -> list[tuple[BBox, list[Glyph]]]:
+    """Find contiguous underscore runs (>= 4 underscores) on a VisualLine representing inference rule bars."""
+    bars: list[tuple[BBox, list[Glyph]]] = []
+    i = 0
+    items = line.items
+    while i < len(items):
+        if items[i].glyph.char == "_":
+            j = i
+            run: list[Glyph] = []
+            while j < len(items) and items[j].glyph.char == "_" and (
+                not run or items[j].glyph.bbox.x0 - run[-1].bbox.x1 <= 4.0
+            ):
+                run.append(items[j].glyph)
+                j += 1
+            if len(run) >= 4:
+                bb = BBox(
+                    min(g.bbox.x0 for g in run),
+                    min(g.bbox.y0 for g in run),
+                    max(g.bbox.x1 for g in run),
+                    max(g.bbox.y1 for g in run),
+                )
+                bars.append((bb, run))
+            i = j
+        else:
+            i += 1
+    return bars
+
+
+def _split_premises_by_gap(items: list[LineGlyph], gap_thr: float = 14.0) -> list[list[LineGlyph]]:
+    """Split premise glyphs horizontally into distinct premises separated by wide whitespace gaps."""
+    non_space = [it for it in items if it.glyph.char.strip()]
+    if not non_space:
+        return []
+    groups: list[list[LineGlyph]] = [[non_space[0]]]
+    for it in non_space[1:]:
+        prev_x1 = groups[-1][-1].glyph.bbox.x1
+        if it.glyph.bbox.x0 - prev_x1 >= gap_thr:
+            groups.append([it])
+        else:
+            groups[-1].append(it)
+    return groups
+
+
+def _extract_inference_rules(
+    lines: list[VisualLine],
+    vector_rule_bars: list[RuleBar],
+    profile: BookProfile,
+) -> tuple[list[LayoutBlock], set[int]]:
+    """Detect and parse inference rule rows (including 2-column rules) from underscore & vector bars."""
+    consumed_line_idxs: set[int] = set()
+    rule_blocks: list[LayoutBlock] = []
+
+    # Collect all bar bands: each band has (bar_y, [(bar_bbox, bar_glyphs, source_line_idx_or_None)])
+    bar_rows: list[tuple[float, list[tuple[BBox, list[Glyph], int | None]]]] = []
+
+    for idx, ln in enumerate(lines):
+        ubars = _extract_underscore_bars(ln)
+        if ubars:
+            bar_rows.append((ln.baseline_y, [(bb, gs, idx) for bb, gs in ubars]))
+
+    for rb in vector_rule_bars:
+        # Merge into existing bar_row if within 6pt vertically, else create new row
+        placed = False
+        for by, entries in bar_rows:
+            if abs(rb.bbox.cy - by) <= 6.0:
+                entries.append((rb.bbox, [], None))
+                placed = True
+                break
+        if not placed:
+            bar_rows.append((rb.bbox.cy, [(rb.bbox, [], None)]))
+
+    bar_rows.sort(key=lambda t: t[0])
+
+    for bar_y, entries in bar_rows:
+        entries.sort(key=lambda e: e[0].x0)
+        # Find nearest visual line directly above bar_y (within 24pt) and directly below (within 26pt)
+        above_idx: int | None = None
+        below_idx: int | None = None
+        best_above_d = 999.0
+        best_below_d = 999.0
+
+        bar_line_idxs = {e[2] for e in entries if e[2] is not None}
+        for idx, ln in enumerate(lines):
+            if idx in consumed_line_idxs or idx in bar_line_idxs:
+                continue
+            dy = bar_y - ln.baseline_y
+            if 4.0 <= dy <= 26.0 and dy < best_above_d:
+                best_above_d = dy
+                above_idx = idx
+            dy_below = ln.baseline_y - bar_y
+            if 5.0 <= dy_below <= 28.0 and dy_below < best_below_d:
+                best_below_d = dy_below
+                below_idx = idx
+
+        if above_idx is None or below_idx is None:
+            continue
+
+        # Check horizontal overlap between bars and above/below lines to avoid false positives (like page divider rules)
+        above_line = lines[above_idx]
+        below_line = lines[below_idx]
+        # Partition x-axis into columns for each bar on this row.
+        # Note: rule names sit to the LEFT of their bar, so give extra room on the left of bar bi>0
+        # (starting right after the previous bar's right edge) so right-column names stay with the right rule!
+        bar_bounds: list[tuple[float, float]] = []
+        for bi, (bb, _gs, _lidx) in enumerate(entries):
+            left_lim = (entries[bi - 1][0].x1 + 12.0) if bi > 0 else 0.0
+            right_lim = (bb.x1 + 12.0) if bi + 1 < len(entries) else 600.0
+            bar_bounds.append((left_lim, right_lim))
+
+        # Check for rule names / side conditions sitting on the bar line itself (or slightly offset)
+        bar_line = lines[next(iter(bar_line_idxs))] if bar_line_idxs else None
+        parsed_rules: list[InferenceRuleNode] = []
+        row_bb = entries[0][0]
+
+        for bi, ((bb, bar_glyphs, _lidx), (x_left, x_right)) in enumerate(zip(entries, bar_bounds)):
+            row_bb = row_bb.union(bb)
+            # Premises in above_line inside [max(x_left, bb.x0 - 40), min(x_right, bb.x1 + 40)]
+            prem_items = [
+                it
+                for it in above_line.items
+                if max(x_left, bb.x0 - 45.0) <= it.glyph.bbox.cx <= min(x_right, bb.x1 + 45.0)
+            ]
+            conc_items = [
+                it
+                for it in below_line.items
+                if max(x_left, bb.x0 - 45.0) <= it.glyph.bbox.cx <= min(x_right, bb.x1 + 45.0)
+            ]
+            if not conc_items and not prem_items:
+                continue
+
+            # Rule name to the left of the bar on bar_line (or within ±6pt of bar_y)
+            name_str: str | None = None
+            side_str: str | None = None
+            name_glyphs: list[LineGlyph] = []
+            side_glyphs: list[LineGlyph] = []
+            if bar_line is not None:
+                for it in bar_line.items:
+                    if it.glyph in bar_glyphs:
+                        continue
+                    cx = it.glyph.bbox.cx
+                    if x_left <= cx < bb.x0 - 3.0:
+                        name_glyphs.append(it)
+                    elif bb.x1 + 3.0 < cx <= x_right:
+                        side_glyphs.append(it)
+            if name_glyphs:
+                name_node = parse_display_math_line(
+                    VisualLine(above_line.page, bar_y, bb, name_glyphs), profile
+                )
+                name_str = serialize_math_node(name_node).strip()
+            if side_glyphs:
+                s_segs, _ = parse_mixed_line(
+                    VisualLine(above_line.page, bar_y, bb, side_glyphs), profile
+                )
+                side_str = serialize_mixed_segments(s_segs).strip()
+
+            for g in bar_glyphs:
+                g.mark(Disposition.COMBINED, "inference_rule_bar")
+
+            prem_slices = _split_premises_by_gap(prem_items, gap_thr=12.0)
+            # Mark any whitespace in prem/conc items as excluded
+            for it in prem_items + conc_items:
+                if not it.glyph.char.strip():
+                    it.glyph.mark(Disposition.EXCLUDED, "inference_whitespace")
+
+            rule = parse_inference_rule_block(
+                premise_slices=prem_slices,
+                conclusion_slice=conc_items,
+                profile=profile,
+                name_text=name_str,
+                side_text=side_str,
+            )
+            parsed_rules.append(rule)
+
+        if parsed_rules:
+            consumed_line_idxs.add(above_idx)
+            consumed_line_idxs.add(below_idx)
+            consumed_line_idxs.update(bar_line_idxs)
+            # Mark any remaining unclaimed whitespace on consumed lines
+            for cidx in (above_idx, below_idx, *bar_line_idxs):
+                for it in lines[cidx].items:
+                    if it.glyph.disposition == Disposition.PENDING:
+                        if not it.glyph.char.strip():
+                            it.glyph.mark(Disposition.EXCLUDED, "inference_row_whitespace")
+                        else:
+                            # E.g. stray label/side text on the above/below line
+                            it.glyph.mark(Disposition.EMITTED, "inference_row_extra")
+
+            row_bb = row_bb.union(above_line.bbox).union(below_line.bbox)
+            latex_rules = r" \qquad ".join(serialize_math_node(r) for r in parsed_rules)
+            rule_blocks.append(
+                LayoutBlock(
+                    kind="inference_rule",
+                    page=above_line.page,
+                    y0=row_bb.y0,
+                    y1=row_bb.y1,
+                    bbox=row_bb,
+                    latex=f"\\[\n{latex_rules}\n\\]",
+                    inference_rules=parsed_rules,
+                )
+            )
+
+    return rule_blocks, consumed_line_idxs
+
+
+def _extract_table_block(
+    lines: list[VisualLine],
+    table_spec: dict[str, Any],
+    profile: BookProfile,
+) -> tuple[LayoutBlock | None, set[int]]:
+    """Extract a multi-column tab-aligned table (e.g., CAM transition table on page 226)."""
+    y_min = float(table_spec.get("y_min", 68.0))
+    y_max = float(table_spec.get("y_max", 450.0))
+    consumed: set[int] = set()
+    table_lines: list[tuple[int, VisualLine]] = []
+    for idx, ln in enumerate(lines):
+        if y_min <= ln.baseline_y <= y_max:
+            table_lines.append((idx, ln))
+            consumed.add(idx)
+
+    if len(table_lines) < 3:
+        return None, set()
+
+    # Determine column x-starts from the header line containing the most tab-separated cells
+    def split_cells(ln: VisualLine, gap_thr: float = 12.0) -> list[list[LineGlyph]]:
+        non_sp = [it for it in ln.items if it.glyph.char.strip()]
+        if not non_sp:
+            return []
+        cells: list[list[LineGlyph]] = [[non_sp[0]]]
+        for it in non_sp[1:]:
+            if it.glyph.bbox.x0 - cells[-1][-1].glyph.bbox.x1 >= gap_thr:
+                cells.append([it])
+            else:
+                cells[-1].append(it)
+        return cells
+
+    # Find the line with 6 columns (or maximum columns >= 4) to anchor column boundaries
+    anchor_cells: list[list[LineGlyph]] = []
+    for _idx, ln in table_lines:
+        cs = split_cells(ln, gap_thr=10.0)
+        if len(cs) > len(anchor_cells):
+            anchor_cells = cs
+    ncols = max(1, len(anchor_cells))
+    col_starts = [c[0].glyph.bbox.x0 for c in anchor_cells]
+
+    rows: list[list[str]] = []
+    full_bb = table_lines[0][1].bbox
+    for _idx, ln in table_lines:
+        full_bb = full_bb.union(ln.bbox)
+        txt = ln.stripped_text
+        # Special top super-header line (`BEFORE   AFTER`)
+        if txt.upper().startswith("BEFORE") and "AFTER" in txt.upper():
+            for it in ln.items:
+                it.glyph.mark(Disposition.EMITTED, "table_superheader")
+            continue
+        col_buckets: list[list[LineGlyph]] = [[] for _ in range(ncols)]
+        for it in ln.items:
+            if not it.glyph.char.strip():
+                it.glyph.mark(Disposition.EXCLUDED, "table_whitespace")
+                continue
+            cx = it.glyph.bbox.x0
+            # Assign to rightmost column whose start <= cx + 8
+            col_i = 0
+            for ci in range(ncols):
+                if cx >= col_starts[ci] - 10.0:
+                    col_i = ci
+            col_buckets[col_i].append(it)
+        row_strs: list[str] = []
+        is_header_row = any(
+            w in txt for w in ("Environment", "Code", "Stack")
+        )
+        for bucket in col_buckets:
+            if not bucket:
+                row_strs.append("")
+                continue
+            sub_ln = VisualLine(ln.page, ln.baseline_y, ln.bbox, bucket)
+            if is_header_row:
+                segs, _ = parse_mixed_line(sub_ln, profile)
+                row_strs.append(r"\textbf{" + serialize_mixed_segments(segs).strip() + "}")
+            else:
+                node = parse_display_math_line(sub_ln, profile)
+                row_strs.append(f"${serialize_math_node(node).strip()}$")
+        rows.append(row_strs)
+
+    col_spec = "lll|lll" if ncols == 6 else ("l" * ncols)
+    tex_lines = [
+        r"\begin{center}",
+        f"\\begin{{tabular}}{{{col_spec}}}",
+        r"\toprule",
+    ]
+    if ncols == 6:
+        tex_lines.append(r"\multicolumn{3}{c|}{\textbf{BEFORE}} & \multicolumn{3}{c}{\textbf{AFTER}} \\")
+        tex_lines.append(r"\midrule")
+    for ri, r in enumerate(rows):
+        tex_lines.append(" & ".join(r) + r" \\")
+        if ri == 0:
+            tex_lines.append(r"\midrule")
+    tex_lines.extend([r"\bottomrule", r"\end{tabular}", r"\end{center}"])
+
+    return (
+        LayoutBlock(
+            kind="table",
+            page=table_lines[0][1].page,
+            y0=full_bb.y0,
+            y1=full_bb.y1,
+            bbox=full_bb,
+            latex="\n".join(tex_lines),
+            table_rows=rows,
+        ),
+        consumed,
+    )
+
+
+def analyze_page_layout(page_ir: PageIR, profile: BookProfile) -> PageLayout:
+    """Analyze a single PageIR into ordered semantic LayoutBlocks."""
+    overbraces, vector_rule_bars = classify_page_primitives(page_ir, profile)
+    body_glyphs = _strip_header_footer(page_ir, profile)
+
+    # Extract vector commutative diagrams first (they mark their glyphs COMBINED)
+    vec_diagrams = parse_vector_diagrams(page_ir)
+    consumed_by_diagrams = set()
+    for d in vec_diagrams:
+        consumed_by_diagrams.update(d.consumed_glyph_ids)
+
+    remaining_glyphs = [
+        g for g in body_glyphs if g.glyph_id not in consumed_by_diagrams and g.disposition == Disposition.PENDING
+    ]
+    lines = build_visual_lines(remaining_glyphs, page_ir.page, profile)
+
+    blocks: list[LayoutBlock] = []
+
+    # Add vector diagrams as LayoutBlocks
+    for d in vec_diagrams:
+        blocks.append(
+            LayoutBlock(
+                kind="vector_diagram",
+                page=page_ir.page,
+                y0=d.bbox.y0,
+                y1=d.bbox.y1,
+                bbox=d.bbox,
+                latex=d.tikzcd_code,
+                diagram=d,
+            )
+        )
+
+    # Add raster bitmap images as clearly marked DiagramFallbackBlocks
+    for img in page_ir.images:
+        blocks.append(
+            LayoutBlock(
+                kind="diagram_fallback",
+                page=page_ir.page,
+                y0=img.bbox.y0,
+                y1=img.bbox.y1,
+                bbox=img.bbox,
+                image=img,
+            )
+        )
+
+    consumed_line_idxs: set[int] = set()
+
+    # Handle declared table pages (e.g., page 226 CAM table)
+    if page_ir.page in profile.table_specs:
+        tbl_block, tbl_idxs = _extract_table_block(lines, profile.table_specs[page_ir.page], profile)
+        if tbl_block is not None:
+            blocks.append(tbl_block)
+            consumed_line_idxs.update(tbl_idxs)
+
+    # Handle overbrace equations (e.g., page 85)
+    if overbraces:
+        # Group overbraces by brace_y (within 10pt)
+        ob_y = overbraces[0].brace_y
+        # Label line sits just above ob_y (baseline within 2..14pt above ob_y)
+        # Equation line sits just below ob_y (baseline within 4..26pt below ob_y)
+        lbl_idx = None
+        eq_idx = None
+        for idx, ln in enumerate(lines):
+            if idx in consumed_line_idxs:
+                continue
+            if 1.0 <= ob_y - ln.baseline_y <= 14.0 and len(ln.stripped_text) <= 12:
+                lbl_idx = idx
+            elif 4.0 <= ln.baseline_y - ob_y <= 28.0:
+                eq_idx = idx
+        if eq_idx is not None:
+            ob_labels: dict[int, MathNode] = {}
+            if lbl_idx is not None:
+                lbl_ln = lines[lbl_idx]
+                for ob_i, ob in enumerate(overbraces):
+                    lbl_items = [
+                        it
+                        for it in lbl_ln.items
+                        if ob.span_x0 - 8.0 <= it.glyph.bbox.cx <= ob.span_x1 + 8.0
+                    ]
+                    if lbl_items:
+                        ob_labels[ob_i] = parse_display_math_line(
+                            VisualLine(page_ir.page, lbl_ln.baseline_y, lbl_ln.bbox, lbl_items),
+                            profile,
+                        )
+                for it in lbl_ln.items:
+                    if it.glyph.disposition == Disposition.PENDING:
+                        it.glyph.mark(Disposition.EXCLUDED, "overbrace_label_whitespace")
+                consumed_line_idxs.add(lbl_idx)
+            eq_ln = lines[eq_idx]
+            eq_node = parse_display_math_line(eq_ln, profile, overbraces=overbraces, overbrace_labels=ob_labels)
+            eq_bb = eq_ln.bbox
+            for ob in overbraces:
+                eq_bb = eq_bb.union(ob.bbox)
+            blocks.append(
+                LayoutBlock(
+                    kind="display_math",
+                    page=page_ir.page,
+                    y0=eq_bb.y0,
+                    y1=eq_bb.y1,
+                    bbox=eq_bb,
+                    latex="\\[\n" + serialize_math_node(eq_node) + "\n\\]",
+                )
+            )
+            consumed_line_idxs.add(eq_idx)
+
+    # Extract inference rule blocks
+    inf_blocks, inf_idxs = _extract_inference_rules(lines, vector_rule_bars, profile)
+    blocks.extend(inf_blocks)
+    consumed_line_idxs.update(inf_idxs)
+
+    # Process remaining lines in top-to-bottom order
+    is_bib_page = page_ir.page >= profile.bibliography_start_page
+    first_txt = lines[0].stripped_text if lines else ""
+    is_toc_page = page_ir.page in (5, 6, 7) and not _CHAPTER_RE.match(first_txt)
+    is_title_page = page_ir.page == 1 and not any(_CHAPTER_RE.match(ln.stripped_text) for ln in lines[:4])
+
+    i = 0
+    while i < len(lines):
+        if i in consumed_line_idxs:
+            i += 1
+            continue
+        ln = lines[i]
+        txt = ln.stripped_text
+        if not txt:
+            for it in ln.items:
+                it.glyph.mark(Disposition.EXCLUDED, "blank_line_whitespace")
+            i += 1
+            continue
+
+        # TOC pages (pp. 5-7): emit structured TOC metadata / exclude dot leaders cleanly
+        if is_toc_page:
+            for it in ln.items:
+                if it.glyph.char == ".":
+                    it.glyph.mark(Disposition.EXCLUDED, "toc_dot_leader")
+                else:
+                    it.glyph.mark(Disposition.EXCLUDED, "toc_page_generated_by_latex")
+            i += 1
+            continue
+
+        # Title page (p. 1 of the book): pure typography, never math-tokenized
+        if is_title_page:
+            from pdf2latex.fonts import escape_latex_text
+
+            for it in ln.items:
+                it.glyph.mark(Disposition.EMITTED, "title_page_text")
+            clean_txt = re.sub(r"  +", " ", txt)
+            esc = escape_latex_text(clean_txt)
+            if ln.is_mostly_italic:
+                esc = f"\\textit{{{esc}}}"
+            blocks.append(
+                LayoutBlock(
+                    kind="title_line",
+                    page=1,
+                    y0=ln.bbox.y0,
+                    y1=ln.bbox.y1,
+                    bbox=ln.bbox,
+                    latex=esc,
+                    raw_text=txt,
+                    meta={"size": ln.dominant_size, "font": ln.dominant_font},
+                )
+            )
+            i += 1
+            continue
+
+        # Chapter heading (`Chapter N` followed by title lines)
+        m_chap = _CHAPTER_RE.match(txt)
+        if m_chap and ln.dominant_size >= 13.5:
+            chap_num = int(m_chap.group(1))
+            for it in ln.items:
+                it.glyph.mark(Disposition.EMITTED, "chapter_number")
+            title_parts: list[str] = []
+            end_bb = ln.bbox
+            j = i + 1
+            while j < len(lines) and j not in consumed_line_idxs:
+                nxt = lines[j]
+                if nxt.dominant_size >= 13.5 and nxt.baseline_y - end_bb.y1 <= 65.0 and not _SECTION_RE.match(nxt.stripped_text):
+                    title_parts.append(_serialize_heading_title(nxt, 0, profile))
+                    end_bb = end_bb.union(nxt.bbox)
+                    j += 1
+                else:
+                    break
+            blocks.append(
+                LayoutBlock(
+                    kind="chapter_heading",
+                    page=page_ir.page,
+                    y0=ln.bbox.y0,
+                    y1=end_bb.y1,
+                    bbox=end_bb,
+                    latex=" ".join(title_parts).strip(),
+                    raw_text=" ".join(title_parts).strip(),
+                    meta={"number": chap_num},
+                )
+            )
+            i = j
+            continue
+
+        # Frontmatter / Bibliography top headings (`INTRODUCTION`, `BIBLIOGRAPHY`, `Appendix`)
+        if ln.dominant_size >= 13.5 and txt in ("INTRODUCTION", "BIBLIOGRAPHY", "Appendix"):
+            for it in ln.items:
+                it.glyph.mark(Disposition.EMITTED, "major_heading")
+            blocks.append(
+                LayoutBlock(
+                    kind="major_heading",
+                    page=page_ir.page,
+                    y0=ln.bbox.y0,
+                    y1=ln.bbox.y1,
+                    bbox=ln.bbox,
+                    latex=txt.title(),
+                    raw_text=txt,
+                )
+            )
+            i += 1
+            continue
+
+        # Subsection heading (`2.4.1 Scott Domains`)
+        m_sub = _SUBSECTION_RE.match(txt)
+        if m_sub and ln.dominant_size >= 13.5 and ln.is_mostly_bold:
+            num = m_sub.group(1)
+            prefix_len = len(txt) - len(m_sub.group(2).lstrip())
+            title_s = _serialize_heading_title(ln, prefix_len, profile)
+            blocks.append(
+                LayoutBlock(
+                    kind="subsection_heading",
+                    page=page_ir.page,
+                    y0=ln.bbox.y0,
+                    y1=ln.bbox.y1,
+                    bbox=ln.bbox,
+                    latex=title_s,
+                    raw_text=m_sub.group(2).strip(),
+                    meta={"number": num},
+                )
+            )
+            i += 1
+            continue
+
+        # Section heading (`1.1 Category: Definition and Examples`)
+        m_sec = _SECTION_RE.match(txt)
+        if m_sec and ln.dominant_size >= 13.5 and ln.is_mostly_bold:
+            num = m_sec.group(1)
+            prefix_len = len(txt) - len(m_sec.group(2).lstrip())
+            title_s = _serialize_heading_title(ln, prefix_len, profile)
+            blocks.append(
+                LayoutBlock(
+                    kind="section_heading",
+                    page=page_ir.page,
+                    y0=ln.bbox.y0,
+                    y1=ln.bbox.y1,
+                    bbox=ln.bbox,
+                    latex=title_s,
+                    raw_text=m_sec.group(2).strip(),
+                    meta={"number": num},
+                )
+            )
+            i += 1
+            continue
+
+        # Sub-part heading inside Ch. 9.6 (`Part 1: Provable isomorphisms of types`)
+        if re.match(r"^Part\s+\d+:", txt) and ln.is_mostly_bold:
+            segs, _ = parse_mixed_line(ln, profile)
+            blocks.append(
+                LayoutBlock(
+                    kind="subsection_heading",
+                    page=page_ir.page,
+                    y0=ln.bbox.y0,
+                    y1=ln.bbox.y1,
+                    bbox=ln.bbox,
+                    latex=_unwrap_outer_textbf(serialize_mixed_segments(segs).strip()),
+                    raw_text=txt,
+                )
+            )
+            i += 1
+            continue
+
+        # Bibliography entries on pages 290-300: each entry starts with an author + [YYYY]
+        # and is separated from the next entry by vertical whitespace (> 19pt) or a new [YYYY] line.
+        if is_bib_page:
+            entry_lines = [ln]
+            j = i + 1
+            while j < len(lines) and j not in consumed_line_idxs:
+                nxt = lines[j]
+                gap = nxt.baseline_y - entry_lines[-1].baseline_y
+                has_year = bool(re.search(r"\[\d{4}[a-z]?\]", nxt.stripped_text))
+                if not has_year and gap <= 19.5:
+                    entry_lines.append(nxt)
+                    j += 1
+                else:
+                    break
+            parts = []
+            bb = entry_lines[0].bbox
+            for el in entry_lines:
+                bb = bb.union(el.bbox)
+                parts.append(_serialize_bib_line(el, profile))
+            blocks.append(
+                LayoutBlock(
+                    kind="bib_entry",
+                    page=page_ir.page,
+                    y0=bb.y0,
+                    y1=bb.y1,
+                    bbox=bb,
+                    latex=" ".join(parts),
+                    raw_text=" ".join(el.stripped_text for el in entry_lines),
+                )
+            )
+            i = j
+            continue
+
+        # Displayed math line(s)
+        if _is_display_math_line(ln):
+            eq_lines = [ln]
+            j = i + 1
+            while (
+                j < len(lines)
+                and j not in consumed_line_idxs
+                and lines[j].baseline_y - eq_lines[-1].baseline_y <= 24.0
+                and _is_display_math_line(lines[j])
+            ):
+                eq_lines.append(lines[j])
+                j += 1
+            bb = eq_lines[0].bbox
+            eq_tex_lines: list[str] = []
+            has_qed = False
+            for el in eq_lines:
+                bb = bb.union(el.bbox)
+                # Check QED diamond
+                qed_items = [it for it in el.items if map_glyph(it.glyph).kind == MappedKind.QED]
+                if qed_items:
+                    has_qed = True
+                    for q in qed_items:
+                        q.glyph.mark(Disposition.EMITTED, "qed_marker")
+                    clean_items = [it for it in el.items if map_glyph(it.glyph).kind != MappedKind.QED]
+                    el = VisualLine(el.page, el.baseline_y, el.bbox, clean_items, el.dominant_font, el.dominant_size)
+                node = parse_display_math_line(el, profile)
+                s_eq = serialize_math_node(node).strip()
+                if s_eq:
+                    eq_tex_lines.append(s_eq)
+            if not eq_tex_lines:
+                # Standalone QED diamond line (e.g. next to a diagram)
+                if has_qed:
+                    blocks.append(
+                        LayoutBlock(
+                            kind="qed_only",
+                            page=page_ir.page,
+                            y0=bb.y0,
+                            y1=bb.y1,
+                            bbox=bb,
+                            latex="",
+                            has_qed=True,
+                        )
+                    )
+                i = j
+                continue
+            if len(eq_tex_lines) == 1:
+                tex = "\\[\n" + eq_tex_lines[0] + "\n\\]"
+            else:
+                tex = "\\begin{gather*}\n" + " \\\\\n".join(eq_tex_lines) + "\n\\end{gather*}"
+            blocks.append(
+                LayoutBlock(
+                    kind="display_math",
+                    page=page_ir.page,
+                    y0=bb.y0,
+                    y1=bb.y1,
+                    bbox=bb,
+                    latex=tex,
+                    has_qed=has_qed,
+                )
+            )
+            i = j
+            continue
+
+        # Numbered theorem-like header (`1.1.1 Definition ...`)
+        m_thm = _NUMBERED_THEOREM_RE.match(txt)
+        if m_thm and ln.items and ln.items[0].glyph.is_bold:
+            num, env_name = m_thm.group(1), m_thm.group(2)
+            # Strip the leading `<num> <env_name>.?` glyphs cleanly by character count
+            prefix_len = len(txt) - len(m_thm.group(3))
+            body_lines, next_i, has_qed, bb = _collect_paragraph_lines(
+                lines, i, consumed_line_idxs, profile, allow_italic_continuation=True
+            )
+            body_tex = _serialize_lines_with_prefix_stripped(body_lines, prefix_len, profile, default_italic=True)
+            blocks.append(
+                LayoutBlock(
+                    kind="theorem_start",
+                    page=page_ir.page,
+                    y0=bb.y0,
+                    y1=bb.y1,
+                    bbox=bb,
+                    latex=body_tex,
+                    raw_text=txt,
+                    meta={"number": num, "env": env_name.lower()},
+                    has_qed=has_qed,
+                    is_italic_body=body_lines[-1].is_mostly_italic,
+                )
+            )
+            i = next_i
+            continue
+
+        # Proof start (`Proof ...` in bold)
+        m_prf = _PROOF_RE.match(txt)
+        if m_prf and ln.items and ln.items[0].glyph.is_bold:
+            prefix_len = len(txt) - len(m_prf.group(1))
+            body_lines, next_i, has_qed, bb = _collect_paragraph_lines(lines, i, consumed_line_idxs, profile)
+            body_tex = _serialize_lines_with_prefix_stripped(body_lines, prefix_len, profile, default_italic=False)
+            blocks.append(
+                LayoutBlock(
+                    kind="proof_start",
+                    page=page_ir.page,
+                    y0=bb.y0,
+                    y1=bb.y1,
+                    bbox=bb,
+                    latex=body_tex,
+                    raw_text=txt,
+                    has_qed=has_qed,
+                )
+            )
+            i = next_i
+            continue
+
+        # Unnumbered environment start (`Exercise ...`, `Remark ...`, `Examples ...`, `References ...`)
+        m_un = _UNNUMBERED_ENV_RE.match(txt)
+        if m_un and ln.items and ln.items[0].glyph.is_bold:
+            env_name = m_un.group(1)
+            prefix_len = len(txt) - len(m_un.group(2))
+            body_lines, next_i, has_qed, bb = _collect_paragraph_lines(lines, i, consumed_line_idxs, profile)
+            body_tex = _serialize_lines_with_prefix_stripped(body_lines, prefix_len, profile, default_italic=False)
+            blocks.append(
+                LayoutBlock(
+                    kind="unnumbered_env",
+                    page=page_ir.page,
+                    y0=bb.y0,
+                    y1=bb.y1,
+                    bbox=bb,
+                    latex=body_tex,
+                    raw_text=txt,
+                    meta={"env": env_name.lower(), "title": env_name},
+                    has_qed=has_qed,
+                )
+            )
+            i = next_i
+            continue
+
+        # List item (`- ...`, `1. ...`, `i. ...`, `ii. ...`)
+        m_list = _LIST_ITEM_RE.match(txt)
+        if m_list:
+            marker = m_list.group(1)
+            prefix_len = len(txt) - len(m_list.group(2))
+            item_lines, next_i, has_qed, bb = _collect_paragraph_lines(lines, i, consumed_line_idxs, profile, stop_on_list=True)
+            is_ital = item_lines[0].is_mostly_italic
+            body_tex = _serialize_lines_with_prefix_stripped(item_lines, prefix_len, profile, default_italic=is_ital)
+            blocks.append(
+                LayoutBlock(
+                    kind="list_item",
+                    page=page_ir.page,
+                    y0=bb.y0,
+                    y1=bb.y1,
+                    bbox=bb,
+                    latex=body_tex,
+                    raw_text=txt,
+                    meta={"marker": marker, "is_italic": is_ital},
+                    has_qed=has_qed,
+                    is_italic_body=is_ital,
+                )
+            )
+            i = next_i
+            continue
+
+        # Ordinary paragraph
+        para_lines, next_i, has_qed, bb = _collect_paragraph_lines(lines, i, consumed_line_idxs, profile, stop_on_list=True)
+        is_ital = para_lines[0].is_mostly_italic and all(pl.is_mostly_italic for pl in para_lines)
+        tex = _join_lines_to_latex(para_lines, profile, default_italic=is_ital)
+        blocks.append(
+            LayoutBlock(
+                kind="paragraph",
+                page=page_ir.page,
+                y0=bb.y0,
+                y1=bb.y1,
+                bbox=bb,
+                latex=tex,
+                raw_text=" ".join(pl.stripped_text for pl in para_lines),
+                has_qed=has_qed,
+                is_italic_body=is_ital,
+                meta={"x0": para_lines[0].x0},
+            )
+        )
+        i = next_i
+
+    blocks.sort(key=lambda b: (b.y0, b.bbox.x0))
+    return PageLayout(page_ir=page_ir, blocks=blocks, vector_diagrams=vec_diagrams, overbraces=overbraces)
+
+
+def _serialize_bib_line(line: VisualLine, profile: BookProfile) -> str:
+    """Serialize a bibliography line cleanly as styled prose (preserving bold/italic & Symbol glyphs without turning author initials into math)."""
+    from pdf2latex.fonts import escape_latex_text
+
+    out: list[str] = []
+    i = 0
+    items = line.items
+    while i < len(items):
+        it = items[i]
+        g = it.glyph
+        m = map_glyph(g)
+        if m.kind == MappedKind.EXCLUDED_CONTROL:
+            g.mark(Disposition.EXCLUDED, m.reason)
+            i += 1
+            continue
+        if g.is_symbol or m.requires_math or it.role != ScriptRole.MAIN:
+            j = i + 1
+            sub = [it]
+            while j < len(items) and (items[j].glyph.is_symbol or map_glyph(items[j].glyph).requires_math or items[j].role != ScriptRole.MAIN):
+                sub.append(items[j])
+                j += 1
+            node = parse_display_math_line(VisualLine(line.page, line.baseline_y, line.bbox, sub), profile)
+            ms = serialize_math_node(node).strip()
+            if ms:
+                out.append(f"${ms}$")
+            i = j
+            continue
+        # Group contiguous text glyphs with identical bold/italic styling
+        bold, ital = g.is_bold, g.is_italic
+        j = i
+        buf: list[str] = []
+        while (
+            j < len(items)
+            and items[j].role == ScriptRole.MAIN
+            and not items[j].glyph.is_symbol
+            and not map_glyph(items[j].glyph).requires_math
+            and items[j].glyph.is_bold == bold
+            and items[j].glyph.is_italic == ital
+        ):
+            items[j].glyph.mark(Disposition.EMITTED, "bib_text")
+            buf.append(items[j].glyph.char)
+            j += 1
+        raw = "".join(buf)
+        lead = " " if raw and raw[0].isspace() else ""
+        trail = " " if len(raw) > 1 and raw[-1].isspace() else ""
+        core = raw.strip()
+        if core:
+            esc = escape_latex_text(core)
+            if bold and ital:
+                esc = f"\\textbf{{\\textit{{{esc}}}}}"
+            elif bold:
+                esc = f"\\textbf{{{esc}}}"
+            elif ital:
+                esc = f"\\textit{{{esc}}}"
+            out.append(lead + esc + trail)
+        elif raw:
+            out.append(" ")
+        i = j
+    return re.sub(r"  +", " ", "".join(out)).strip()
+
+
+def _serialize_heading_title(line: VisualLine, prefix_chars: int, profile: BookProfile) -> str:
+    """Strip leading section number glyphs and serialize heading text cleanly without redundant \\textbf."""
+    from pdf2latex.fonts import escape_latex_text
+
+    leading_ws = len(line.raw_text) - len(line.raw_text.lstrip())
+    cut = leading_ws + prefix_chars
+    for idx, it in enumerate(line.items):
+        if idx < cut:
+            it.glyph.mark(Disposition.EMITTED, "heading_number_prefix")
+    rest = line.items[cut:]
+    while rest and not rest[0].glyph.char.strip():
+        rest[0].glyph.mark(Disposition.EXCLUDED, "heading_prefix_space")
+        rest = rest[1:]
+    # Emit heading tokens cleanly: ordinary Times-Bold chars as plain text, Symbol/scripts as inline math
+    out: list[str] = []
+    i = 0
+    while i < len(rest):
+        it = rest[i]
+        g = it.glyph
+        m = map_glyph(g)
+        if m.kind == MappedKind.EXCLUDED_CONTROL:
+            g.mark(Disposition.EXCLUDED, m.reason)
+            i += 1
+            continue
+        if g.is_symbol or m.requires_math or it.role != ScriptRole.MAIN:
+            j = i + 1
+            sub_items = [it]
+            while j < len(rest) and (rest[j].glyph.is_symbol or map_glyph(rest[j].glyph).requires_math or rest[j].role != ScriptRole.MAIN):
+                sub_items.append(rest[j])
+                j += 1
+            node = parse_display_math_line(VisualLine(line.page, line.baseline_y, line.bbox, sub_items), profile)
+            ms = serialize_math_node(node).strip()
+            if ms:
+                out.append(f"${ms}$")
+            i = j
+        else:
+            g.mark(Disposition.EMITTED, "heading_text")
+            out.append(escape_latex_text(g.char))
+            i += 1
+    return re.sub(r"  +", " ", "".join(out)).strip()
+
+
+def _unwrap_outer_textbf(s: str) -> str:
+    s = s.strip()
+    if s.startswith(r"\textbf{") and s.endswith("}"):
+        # Verify matching brace closes at the very end
+        depth = 0
+        for idx, ch in enumerate(s[7:], start=7):
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    if idx == len(s) - 1:
+                        return s[8:-1].strip()
+                    break
+    return s
+
+
+def _collect_paragraph_lines(
+    lines: list[VisualLine],
+    start: int,
+    consumed: set[int],
+    profile: BookProfile,
+    *,
+    allow_italic_continuation: bool = False,
+    stop_on_list: bool = False,
+) -> tuple[list[VisualLine], int, bool, BBox]:
+    """Group consecutive lines into a single logical paragraph using vertical gaps & indents."""
+    group = [lines[start]]
+    bb = lines[start].bbox
+    j = start + 1
+    while j < len(lines):
+        if j in consumed:
+            break
+        nxt = lines[j]
+        ntxt = nxt.stripped_text
+        if not ntxt:
+            break
+        # Stop at headings, theorems, proofs, unnumbered envs, display math, or big vertical gaps
+        if nxt.dominant_size >= 13.5:
+            break
+        if _CHAPTER_RE.match(ntxt) or _SECTION_RE.match(ntxt) or _SUBSECTION_RE.match(ntxt):
+            break
+        if (_NUMBERED_THEOREM_RE.match(ntxt) or _PROOF_RE.match(ntxt) or _UNNUMBERED_ENV_RE.match(ntxt)) and nxt.items and nxt.items[0].glyph.is_bold:
+            break
+        if stop_on_list and _LIST_ITEM_RE.match(ntxt):
+            break
+        if _is_display_math_line(nxt):
+            break
+        if nxt.baseline_y - group[-1].baseline_y > profile.paragraph_gap_threshold:
+            break
+        # Paragraph first-line indent check (Word indents new paragraphs at x0 >= 71pt vs left margin ~57pt)
+        if nxt.x0 >= 70.0 and group[-1].x0 < 66.0 and not _LIST_ITEM_RE.match(group[0].stripped_text):
+            break
+        # Stop if switching sharply from italic theorem statement to upright prose after a sentence end
+        if group[-1].is_mostly_italic and not nxt.is_mostly_italic and group[-1].stripped_text.endswith("."):
+            if not allow_italic_continuation:
+                break
+        group.append(nxt)
+        bb = bb.union(nxt.bbox)
+        j += 1
+
+    has_qed = any(
+        map_glyph(it.glyph).kind == MappedKind.QED for ln in group for it in ln.items
+    )
+    return group, j, has_qed, bb
+
+
+def _join_lines_to_latex(
+    lines: list[VisualLine],
+    profile: BookProfile,
+    *,
+    default_italic: bool = False,
+) -> str:
+    """Join wrapped VisualLines conservatively (handling end-of-line hyphenation cleanly)."""
+    parts: list[str] = []
+    for ln in lines:
+        segs, _ = parse_mixed_line(ln, profile)
+        s = serialize_mixed_segments(segs, default_italic=default_italic).strip()
+        if not s:
+            continue
+        if parts and parts[-1].endswith("-") and s and s[0].islower() and not parts[-1].endswith("--"):
+            # Conservative de-hyphenation only for lowercase alphabetic continuation (not `lambda-calculus`)
+            prev_word = parts[-1].rsplit(" ", 1)[-1]
+            if len(prev_word) >= 4 and prev_word[:-1].isalpha() and not prev_word.lower().startswith(("lambda", "type", "semi", "non", "co", "sub", "pre", "well", "pair")):
+                parts[-1] = parts[-1][:-1] + s
+                continue
+        parts.append(s)
+    return " ".join(parts)
+
+
+def _serialize_lines_with_prefix_stripped(
+    lines: list[VisualLine],
+    prefix_chars: int,
+    profile: BookProfile,
+    *,
+    default_italic: bool = False,
+) -> str:
+    """Mark the leading prefix glyphs (e.g. `1.1.1 Definition `) as emitted and serialize the rest."""
+    first = lines[0]
+    # Advance through first.items until prefix_chars of stripped_text have been consumed
+    leading_ws = len(first.raw_text) - len(first.raw_text.lstrip())
+    cut = leading_ws + prefix_chars
+    for idx, it in enumerate(first.items):
+        if idx < cut:
+            it.glyph.mark(Disposition.EMITTED, "env_header_prefix")
+    rest_items = first.items[cut:]
+    # Trim leading spaces from rest_items
+    while rest_items and not rest_items[0].glyph.char.strip():
+        rest_items[0].glyph.mark(Disposition.EXCLUDED, "env_header_space")
+        rest_items = rest_items[1:]
+    mod_lines = [
+        VisualLine(first.page, first.baseline_y, first.bbox, rest_items, first.dominant_font, first.dominant_size)
+    ] + lines[1:]
+    return _join_lines_to_latex(mod_lines, profile, default_italic=default_italic)

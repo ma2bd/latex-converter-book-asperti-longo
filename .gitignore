@@ -1,0 +1,23 @@
+# Original source PDF and downloaded inputs (NEVER commit copyrighted material)
+inputs/
+
+# Generated LaTeX, compiled PDFs, intermediate dumps, and reports
+build/
+
+# Python virtual environments and caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# OS / editor artifacts
+.DS_Store
+*.swp
+*.swo
+.vscode/
+.idea/

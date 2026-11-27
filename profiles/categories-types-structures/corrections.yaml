@@ -1,0 +1,60 @@
+# Declarative source-derived structural and geometric corrections.
+# Every rule operates strictly on source-derived glyphs/geometry (never supplies
+# hardcoded book text) and records a clear rationale.
+
+version: 1
+
+# Pages known to contain vector commutative diagrams drawn from PDF paths + text glyphs
+vector_diagram_pages:
+  - page: 75
+    rationale: "Section 4.2 monoid and monad associativity/unit diagrams (4 vector diagrams)"
+    expected_diagrams: 4
+  - page: 76
+    rationale: "Section 4.2 T-algebra over a monad diagrams (2 vector diagrams below bitmap comonad)"
+    expected_diagrams: 2
+  - page: 79
+    rationale: "Section 4.3 monoidal category pentagon and unit triangle (2 vector diagrams)"
+    expected_diagrams: 2
+  - page: 91
+    rationale: "Section 4.4 *-autonomous category triangle and proposition 4.4.5 square (2 vector diagrams)"
+    expected_diagrams: 2
+  - page: 237
+    rationale: "Section 9.6 type normal form isomorphism square with curved arrowheads (1 vector diagram)"
+    expected_diagrams: 1
+
+# Pages with vector Bezier overbraces over displayed equations
+overbrace_pages:
+  - page: 85
+    rationale: "Section 4.3 finite Petri net n-fold product/coproduct equation with 3 Bezier overbraces"
+    expected_overbraces: 3
+
+# Pages with tabular multi-column layouts aligned by tab stops
+table_pages:
+  - page: 226
+    rationale: "Section 9.4 Categorical Abstract Machine 6-column state transition table (BEFORE/AFTER)"
+    y_min: 70.0
+    y_max: 275.0
+    column_headers: ["Environment", "Code", "Stack", "Environment", "Code", "Stack"]
+
+# Glyph-level geometric rules
+glyph_rules:
+  - id: exclude_symbol_0x1f
+    font: Symbol
+    codepoint: 0x001F
+    action: exclude
+    reason: source_control_char_0x1f
+    rationale: "Classic Mac Word 5.1 soft-hyphen/control byte rendered as empty missing-glyph box in Distiller PDF"
+
+  - id: macroman_ring_as_circ
+    fonts: [Times-Roman, Times-Italic]
+    codepoint: 0x02DA
+    action: map_math_symbol
+    latex: "\\circ"
+    rationale: "MacRoman 0xFB ring-above shifted -3pt is used throughout the book for morphism composition"
+
+  - id: apple_pua_turnstile_pair
+    font: Symbol
+    sequence: [0xF8E7, 0xF8FA]
+    action: combine_math_symbol
+    latex: "\\vdash"
+    rationale: "Apple Symbol vertical+horizontal box pieces form the sequent turnstile on pp. 199, 233-234"
