@@ -1,0 +1,113 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      run_full_book:
+        description: "Fetch source PDF and run full 300-page validation"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint-and-synthetic:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Guard against committed inputs or generated outputs
+        run: |
+          if git ls-files inputs/ build/ '*.pdf' | grep -q .; then
+            echo "ERROR: Prohibited input or generated artifact tracked in git!"
+            exit 1
+          fi
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.lock
+
+      - name: Install pinned Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.lock
+          pip install -e . --no-deps
+
+      - name: Install TeX Live packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            texlive-latex-base \
+            texlive-latex-recommended \
+            texlive-latex-extra \
+            texlive-fonts-recommended \
+            texlive-pictures \
+            texlive-science \
+            lmodern
+
+      - name: Lint with Ruff
+        run: ruff check src tests tools
+
+      - name: Run unit & synthetic PDF tests
+        run: pytest -v
+
+  full-book-validation:
+    if: github.event_name == 'workflow_dispatch' && inputs.run_full_book == true
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.lock
+
+      - name: Install pinned Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.lock
+          pip install -e . --no-deps
+
+      - name: Install TeX Live packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            texlive-latex-base \
+            texlive-latex-recommended \
+            texlive-latex-extra \
+            texlive-fonts-recommended \
+            texlive-pictures \
+            texlive-science \
+            lmodern
+
+      - name: Fetch and verify source PDF checksum
+        run: |
+          mkdir -p inputs
+          curl -fsSL -o inputs/book.pdf \
+            https://www.di.ens.fr/users/longo/files/CategTypesStructures/book.pdf
+          echo "24d6d859415a9c155047f10b2a3750b9cac591831e2df42ff94ec43c5e58baf0  inputs/book.pdf" | sha256sum -c -
+
+      - name: Benchmark, strict full-book validation, and determinism check
+        run: |
+          python -m pdf2latex benchmark inputs/book.pdf
+          python -m pdf2latex validate inputs/book.pdf --strict
+          python -m pdf2latex check-determinism inputs/book.pdf
+
+      - name: Upload non-copyrighted coverage reports only
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-reports
+          path: |
+            build/reports/coverage.json
+            build/reports/coverage.md
