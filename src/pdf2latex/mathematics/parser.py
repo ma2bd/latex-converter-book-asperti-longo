@@ -139,6 +139,14 @@ def _build_math_sequence(glyphs: list[LineGlyph], profile: BookProfile) -> MathN
     nodes: list[MathNode] = []
     i = 0
     n = len(glyphs)
+    # Track quantifier header state (0=none, 1=just saw \forall/\exists, 2=var read, 3=rel read, 4=domain read)
+    # so source whitespace separating a quantifier block from the formula body becomes explicit `\,`!
+    quant_state = 0
+    quant_depth = 0
+    _QUANT_CHARS = ("\u2200", "\u2203")
+    _QUANT_REL_CHARS = ("\u2208", "\u2286", "\u2282", ":")
+    _DOMAIN_CONT_CHARS = (",", "\u00d7", "\u2297", "\u2295", "\u222a", "\u2229", "\u2192", "[", "'", "\u2019", ")", "]", "}", ".", ";", ":", "+", "-")
+
     while i < n:
         lg = glyphs[i]
         g = lg.glyph
@@ -150,7 +158,22 @@ def _build_math_sequence(glyphs: list[LineGlyph], profile: BookProfile) -> MathN
             continue
         if m.kind == MappedKind.WHITESPACE:
             g.mark(Disposition.EXCLUDED, "math_whitespace")
-            i += 1
+            # Consume consecutive whitespace and check if a quantifier block just ended
+            j_ws = i + 1
+            while j_ws < n and map_glyph(glyphs[j_ws].glyph).kind == MappedKind.WHITESPACE:
+                glyphs[j_ws].glyph.mark(Disposition.EXCLUDED, "math_whitespace")
+                j_ws += 1
+            if quant_state in (2, 4) and quant_depth == 0 and j_ws < n:
+                nxt_lg = glyphs[j_ws]
+                nxt_ch = nxt_lg.glyph.char
+                if nxt_lg.role == ScriptRole.MAIN:
+                    if quant_state == 2 and nxt_ch not in _QUANT_REL_CHARS and nxt_ch not in (",", "'", "\u2019", ".", ";", ")", "]", "}"):
+                        nodes.append(SymbolNode(r"\,", kind="space"))
+                        quant_state = 0
+                    elif quant_state == 4 and nxt_ch not in _DOMAIN_CONT_CHARS:
+                        nodes.append(SymbolNode(r"\,", kind="space"))
+                        quant_state = 0
+            i = j_ws
             continue
 
         # Multi-glyph operators: Apple PUA turnstile, ASCII |-, linear multimap —o
@@ -318,6 +341,10 @@ def _build_math_sequence(glyphs: list[LineGlyph], profile: BookProfile) -> MathN
             if g.underlined:
                 node = UnderlineNode(node)
             nodes.append(node)
+            if quant_state == 1:
+                quant_state = 2
+            elif quant_state == 3:
+                quant_state = 4
             i = j
             continue
 
@@ -346,6 +373,27 @@ def _build_math_sequence(glyphs: list[LineGlyph], profile: BookProfile) -> MathN
         # Collapse contiguous underlined main glyphs of same kind? Individual nodes already handle UnderlineNode.
         nd = _glyph_to_math_node(g)
         if nd is not None:
+            # Update quantifier-header state machine for non-alpha symbols/delimiters
+            if g.char in _QUANT_CHARS:
+                quant_state = 1
+                quant_depth = 0
+            elif quant_state > 0:
+                if g.char in ("(", "[", "{"):
+                    quant_depth += 1
+                elif g.char in (")", "]", "}"):
+                    quant_depth = max(0, quant_depth - 1)
+                elif quant_depth == 0:
+                    if g.char in _QUANT_REL_CHARS and quant_state in (1, 2):
+                        quant_state = 3
+                    elif g.char == "," and quant_state == 2:
+                        quant_state = 1
+                    elif g.char in (".", ";") or (g.char == "," and quant_state == 4):
+                        quant_state = 0
+                    elif quant_state == 1:
+                        quant_state = 2
+                    elif quant_state == 3:
+                        quant_state = 4
+
             # Handle trailing `°` (U+00B0) as superscript `^\circ` when it's unary lifting (e.g. a°, e°, _°)
             # i.e. preceded by identifier/underscore and NOT followed by an operand (followed by space, punct, colon, rparen, end)
             if g.codepoint == 0x00B0 and nodes:
@@ -927,6 +975,45 @@ def parse_mixed_line(
             if _is_math_candidate_word(a, pn, nn, profile):
                 is_math[idx] = True
 
+    # Attach hom-set brackets `<Cat> [a, b]` (e.g. `C [0,0]`, `X [Ga, Gd_i]`, `PER [R,S]`) into the same math span
+    for idx, a in enumerate(atoms):
+        is_cat_head = (
+            (is_math[idx] and a.bold)
+            or (a.kind == "word" and a.text in profile.bold_category_tokens)
+            or (a.kind == "word" and a.text in ("PER", "Set", "Cat", "Top", "Grp", "Pos", "EN", "ER"))
+        )
+        if not is_cat_head:
+            continue
+        n_idx = idx + 1
+        while n_idx < len(atoms) and atoms[n_idx].kind == "space":
+            n_idx += 1
+        if n_idx >= len(atoms) or atoms[n_idx].text != "[":
+            continue
+        if atoms[n_idx].x0 - a.x1 > 10.0:
+            continue
+        # Find matching `]` within 14 atoms; ensure contents look like a hom-set (contains `,` and no long lowercase prose)
+        depth = 0
+        close_idx: int | None = None
+        has_comma = False
+        has_prose = False
+        for k in range(n_idx, min(len(atoms), n_idx + 16)):
+            tk = atoms[k].text
+            if tk == "[":
+                depth += 1
+            elif tk == "]":
+                depth -= 1
+                if depth == 0:
+                    close_idx = k
+                    break
+            elif tk == ",":
+                has_comma = True
+            elif atoms[k].kind == "word" and len(tk) >= 4 and tk.islower() and tk not in _MATH_IDENTIFIERS:
+                has_prose = True
+        if close_idx is not None and has_comma and not has_prose:
+            is_math[idx] = True
+            for k in range(idx + 1, close_idx + 1):
+                is_math[k] = True
+
     # Second pass: attach math punctuation (`(`, `)`, `[`, `]`, `{`, `}`, `:`, `,`, `;`, `'`, `/`, `-`, `!`, `*`, `|`)
     # when adjacent to math atoms
     _MATH_PUNCT = set("()[]{}:,;'-/!*|")
@@ -973,12 +1060,20 @@ def parse_mixed_line(
                     if a.text not in ("is", "in", "of", "to", "or", "if", "as", "by", "on", "be", "an", "at"):
                         is_math[idx] = True
 
-    # Bridge single spaces between two math atoms into the same math span (if gap isn't huge tab gap)
-    for idx, a in enumerate(atoms):
-        if a.kind == "space":
-            if idx > 0 and idx + 1 < len(atoms) and is_math[idx - 1] and is_math[idx + 1]:
-                if a.x1 - a.x0 <= 18.0:
-                    is_math[idx] = True
+    # Bridge space runs between two math atoms into the same math span (if gap isn't a huge tab gap)
+    idx = 0
+    while idx < len(atoms):
+        if atoms[idx].kind == "space":
+            j_sp = idx
+            while j_sp < len(atoms) and atoms[j_sp].kind == "space":
+                j_sp += 1
+            if idx > 0 and j_sp < len(atoms) and is_math[idx - 1] and is_math[j_sp]:
+                if atoms[j_sp].x0 - atoms[idx - 1].x1 <= 18.0:
+                    for k in range(idx, j_sp):
+                        is_math[k] = True
+            idx = j_sp
+        else:
+            idx += 1
 
     # Ensure balanced parentheses/brackets/braces inside each math span!
     # If a math span starts with unbalanced `)` or ends with unbalanced `(`, push that punct back to prose.
@@ -1013,17 +1108,57 @@ def parse_mixed_line(
         if is_math[i]:
             j = i
             math_nodes: list[MathNode] = []
+            q_state = 0
+            q_depth = 0
+            _Q_CHARS = ("\u2200", "\u2203")
+            _Q_REL = ("\u2208", "\u2286", "\u2282", ":")
+            _Q_DOM_CONT = (",", "\u00d7", "\u2297", "\u2295", "\u222a", "\u2229", "\u2192", "[", "'", "\u2019", ")", "]", "}", ".", ";", ":", "+", "-")
             while j < len(atoms) and is_math[j]:
                 a = atoms[j]
                 if a.kind == "space":
                     for g in a.glyphs:
                         g.mark(Disposition.EXCLUDED, "math_inline_space")
-                elif a.node is not None:
-                    math_nodes.append(a.node)
+                    # Peek ahead past consecutive spaces to see if a quantifier block just ended
+                    k_nxt = j + 1
+                    while k_nxt < len(atoms) and is_math[k_nxt] and atoms[k_nxt].kind == "space":
+                        k_nxt += 1
+                    if q_state in (2, 4) and q_depth == 0 and k_nxt < len(atoms) and is_math[k_nxt]:
+                        nxt_a = atoms[k_nxt]
+                        nxt_ch = nxt_a.glyphs[0].char if nxt_a.glyphs else (nxt_a.text[0] if nxt_a.text else "")
+                        if q_state == 2 and nxt_ch not in _Q_REL and nxt_ch not in (",", "'", "\u2019", ".", ";", ")", "]", "}"):
+                            math_nodes.append(SymbolNode(r"\,", kind="space"))
+                            q_state = 0
+                        elif q_state == 4 and nxt_ch not in _Q_DOM_CONT:
+                            math_nodes.append(SymbolNode(r"\,", kind="space"))
+                            q_state = 0
                 else:
-                    # Convert word/punct atom into MathNode
-                    lgs = [LineGlyph(g, ScriptRole.MAIN, 0.0) for g in a.glyphs]
-                    math_nodes.append(_build_math_sequence(lgs, profile))
+                    if a.node is not None:
+                        math_nodes.append(a.node)
+                    else:
+                        lgs = [LineGlyph(g, ScriptRole.MAIN, 0.0) for g in a.glyphs]
+                        math_nodes.append(_build_math_sequence(lgs, profile))
+                    # Advance quantifier-header state across all glyphs of non-space atom
+                    ch0 = a.glyphs[0].char if a.glyphs else (a.text[0] if a.text else "")
+                    if ch0 in _Q_CHARS:
+                        q_state = 1
+                        q_depth = 0
+                    elif q_state > 0:
+                        for gg in a.glyphs:
+                            if gg.char in ("(", "[", "{"):
+                                q_depth += 1
+                            elif gg.char in (")", "]", "}"):
+                                q_depth = max(0, q_depth - 1)
+                        if q_depth == 0 and ch0 not in ("(", "[", "{", ")", "]", "}"):
+                            if ch0 in _Q_REL and q_state in (1, 2):
+                                q_state = 3
+                            elif ch0 == "," and q_state == 2:
+                                q_state = 1
+                            elif ch0 in (".", ";") or (ch0 == "," and q_state == 4):
+                                q_state = 0
+                            elif q_state == 1:
+                                q_state = 2
+                            elif q_state == 3:
+                                q_state = 4
                 j += 1
             if math_nodes:
                 expr = math_nodes[0] if len(math_nodes) == 1 else SequenceNode(math_nodes)

@@ -103,8 +103,81 @@ def to_title_case(heading: str) -> str:
     return "".join(out_parts).strip()
 
 
+def _rewrite_set_comprehensions(expr: str) -> str:
+    """Convert set-comprehension `/` and `|` separators inside `\\{ ... \\}` to `\\mid`,
+    while preserving quotients (`X/R`) and substitutions (`[N/x]`)."""
+    if r"\{" not in expr or ("/" not in expr and "|" not in expr):
+        return expr
+
+    _PRED_TOKENS = (r"\in", r"\exists", r"\forall", "=", r"\le", r"\ge", "<", ">", r"\subseteq", r"\subset", r"\to", r"\vdash", r"\mid", ",", "(")
+    out: list[str] = []
+    i = 0
+    n = len(expr)
+    while i < n:
+        if expr.startswith(r"\{", i):
+            # Scan to matching `\}` (or end of expr if set comprehension spans into prose)
+            set_depth = 1
+            group_depth = 0  # (), [], {}
+            j = i + 2
+            cand_pos: int | None = None
+            cand_ch: str = ""
+            while j < n and set_depth > 0:
+                if expr.startswith(r"\{", j):
+                    set_depth += 1
+                    j += 2
+                    continue
+                if expr.startswith(r"\}", j):
+                    set_depth -= 1
+                    if set_depth == 0:
+                        break
+                    j += 2
+                    continue
+                ch = expr[j]
+                if ch == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if ch in ("(", "[", "{"):
+                    group_depth += 1
+                elif ch in (")", "]", "}"):
+                    group_depth = max(0, group_depth - 1)
+                elif set_depth == 1 and group_depth == 0 and cand_pos is None:
+                    if ch == "|" and (j + 1 >= n or expr[j + 1] != "|"):
+                        cand_pos = j
+                        cand_ch = "|"
+                    elif ch == "/":
+                        cand_pos = j
+                        cand_ch = "/"
+                j += 1
+
+            end_idx = j + 2 if (j < n and expr.startswith(r"\}", j)) else j
+            inner_lhs = expr[i + 2 : cand_pos] if cand_pos is not None else ""
+            inner_rhs = expr[cand_pos + 1 : j] if cand_pos is not None else ""
+
+            should_replace = False
+            if cand_pos is not None:
+                if cand_ch == "|":
+                    should_replace = True
+                elif cand_ch == "/":
+                    has_pred_rhs = any(tok in inner_rhs for tok in _PRED_TOKENS)
+                    has_set_lhs = any(tok in inner_lhs for tok in (r"\in", r"\rangle", ")"))
+                    if has_pred_rhs or (has_set_lhs and len(inner_rhs.strip()) >= 2):
+                        should_replace = True
+
+            if should_replace and cand_pos is not None:
+                lhs_clean = expr[i:cand_pos].rstrip()
+                rhs_clean = expr[cand_pos + 1 : end_idx].lstrip()
+                out.append(lhs_clean + r" \mid " + rhs_clean)
+            else:
+                out.append(expr[i:end_idx])
+            i = end_idx
+            continue
+        out.append(expr[i])
+        i += 1
+    return "".join(out)
+
+
 def _idiomatic_math_expr(expr: str) -> str:
-    """Rewrite a LaTeX math expression to use semantic macros, `\\colon`, and `\\bigcup`/`\\bigcap`."""
+    """Rewrite a LaTeX math expression to use semantic macros, `\\colon`, `\\mid`, and `\\bigcup`/`\\bigcap`."""
     # 1. `\mathbf{C}` / `\mathbf{Set}` -> `\cat{C}` / `\cat{Set}` for known category names
     def repl_cat(m: re.Match[str]) -> str:
         name = m.group(1)
@@ -131,7 +204,14 @@ def _idiomatic_math_expr(expr: str) -> str:
     s = re.sub(r"\\cup(?=_\{)", r"\\bigcup", s)
     s = re.sub(r"\\cap(?=_\{)", r"\\bigcap", s)
 
-    # 4. Morphism typing colon `f:a\to b` -> `f \colon a \to b`
+    # 4. Prefix Linear Logic bang `!` before an operand (`!A`, `!\fst`, `!(A\cap B)`) -> `\mathord{!}`
+    # so TeX does not treat `!` as `\mathclose` and strip binary spacing from preceding `\circ` / `\otimes`
+    s = re.sub(r"(?<!\\mathord\{)!(?=[A-Za-z\\(])", lambda _: r"\mathord{!}", s)
+
+    # 5. Set comprehensions `\{ x / P(x) \}` and `\{ x | P(x) \}` -> `\{ x \mid P(x) \}`
+    s = _rewrite_set_comprehensions(s)
+
+    # 6. Morphism typing colon `f:a\to b` -> `f \colon a \to b`
     # Apply only when `:` is NOT part of `:=` and is followed later in the same expression by `\to`
     if r"\to" in s and ":=" not in s:
         s = re.sub(r"(?<!:):(?!\s*=)(?=[^,;\]]*\\to\b)", lambda _: r" \colon ", s)
@@ -357,6 +437,9 @@ def idiomatic_transform_lines(lines: list[str]) -> list[str]:
             s = re.sub(r"\\mathrm\{([A-Za-z]+)\}", lambda m: _MATH_OPERATOR_MACROS.get(m.group(1), m.group(0)), s)
             for macro in _MATH_OPERATOR_MACROS.values():
                 s = re.sub(re.escape(macro) + r"(?=[A-Za-z])", lambda _, mc=macro: mc + " ", s)
+            # In tikz-cd arrow labels (\scriptstyle), TeX suppresses \medmuskip around \circ; add explicit \, spacing
+            if r"\arrow[" in s and r"\circ" in s:
+                s = re.sub(r"(?<!\\,)\\circ(?!\\,)", lambda _: r"\,\circ\,", s)
             out.append(s)
             i += 1
             continue
@@ -385,6 +468,18 @@ def idiomatic_transform_lines(lines: list[str]) -> list[str]:
                 p = re.sub(r"\bi\.e\.", r"\\ie{}", p)
                 p = re.sub(r"\be\.g\.", r"\\eg{}", p)
                 new_segs.append(p)
+        # Insert non-breaking tie `~` between short prepositions (`in`, `of`, `to`, `on`, `over`, `from`, `by`, `at`, `as`, `for`)
+        # and an immediately following short math symbol (e.g. `in $\cat{C}$` -> `in~$\cat{C}$`, `of $X$` -> `of~$X$`)
+        _SHORT_MATH_RE = re.compile(
+            r"^\$(?:\\cat\{[A-Za-z]+\}|\\mathbf\{[A-Za-z]+\}|[A-Za-z](?:_\{?[A-Za-z0-9']+\}?)?(?:\^\{?[A-Za-z0-9'*-]+\}?)?)\$$"
+        )
+        for idx_s in range(len(new_segs) - 1):
+            if not new_segs[idx_s].startswith("$") and _SHORT_MATH_RE.match(new_segs[idx_s + 1]):
+                new_segs[idx_s] = re.sub(
+                    r"\b(in|of|to|on|over|from|by|at|as|for) $",
+                    r"\1~",
+                    new_segs[idx_s],
+                )
         s = "".join(new_segs)
 
         out.append(s)

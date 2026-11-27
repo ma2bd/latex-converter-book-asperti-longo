@@ -325,9 +325,14 @@ def _render_blocks_to_latex(
             item_body = blk.latex
             if item_body.startswith("["):
                 item_body = "{}" + item_body
-            # Preserve exact original non-arabic markers (e.g., `ia.`, `ib.`, `ii.`, `i.`, `(1)`, `a.`)
+            # Preserve non-arabic markers; in idiomatic mode format roman/lettered labels as `(i)`, `(ia)`, `(a)`
             if not is_bullet and not re.match(r"^\d+\.$", marker):
-                out.append(f"  \\item[{marker}] {item_body}")
+                disp_marker = marker
+                if idiomatic:
+                    m_rom = re.match(r"^([ivx]+[a-d]?|[a-d])[.)]$", marker)
+                    if m_rom:
+                        disp_marker = f"({m_rom.group(1)})"
+                out.append(f"  \\item[{disp_marker}] {item_body}")
             else:
                 out.append(f"  \\item {item_body}")
             if blk.has_qed and open_env == "proof":
