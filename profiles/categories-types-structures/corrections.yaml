@@ -30,10 +30,17 @@ overbrace_pages:
 
 # Pages with tabular multi-column layouts aligned by tab stops
 table_pages:
+  - page: 9
+    rationale: "Section 1.1 examples of categories 3-column table (Category / Objects / Morphisms)"
+    y_min: 320.0
+    y_max: 450.0
+    cell_mode: prose
+    column_headers: ["Category", "Objects", "Morphisms"]
   - page: 226
     rationale: "Section 9.4 Categorical Abstract Machine 6-column state transition table (BEFORE/AFTER)"
     y_min: 70.0
     y_max: 275.0
+    cell_mode: math
     column_headers: ["Environment", "Code", "Stack", "Environment", "Code", "Stack"]
 
 # Glyph-level geometric rules

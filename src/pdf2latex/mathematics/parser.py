@@ -767,7 +767,19 @@ def _tokenize_mixed_line(line: VisualLine, profile: BookProfile) -> list[_Atom]:
             )
         i = j
 
-    return atoms
+    # Insert virtual geometric spaces whenever Word 5.1 used a spaceless TD tab jump (gap >= 2.8pt)
+    # between two adjacent non-space tokens so words never glue across tab stops.
+    spaced: list[_Atom] = []
+    for atom in atoms:
+        if (
+            spaced
+            and spaced[-1].kind != "space"
+            and atom.kind != "space"
+            and atom.x0 - spaced[-1].x1 >= 2.8
+        ):
+            spaced.append(_Atom(kind="space", x0=spaced[-1].x1, x1=atom.x0, text=" ", glyphs=[]))
+        spaced.append(atom)
+    return spaced
 
 
 def _is_math_candidate_word(atom: _Atom, prev_a: _Atom | None, next_a: _Atom | None, profile: BookProfile) -> bool:
@@ -802,7 +814,9 @@ def _is_math_candidate_word(atom: _Atom, prev_a: _Atom | None, next_a: _Atom | N
                 if w == "I" and next_a.text.lower() in ("is", "are", "have", "can", "will", "would"):
                     return False
                 return True
-            if prev_a and prev_a.text in ("(", "[", "{", ","):
+            if prev_a and prev_a.text in ("(", "[", "{", ",") and (
+                next_a is None or next_a.text in (",", ":", ")", "]", "}", "'") or len(next_a.text) <= 1
+            ):
                 return True
             return False
         # Any other single letter (b, c, d, f, g, h, m, n, p, q, r, s, t, x, y, z, B..Z)

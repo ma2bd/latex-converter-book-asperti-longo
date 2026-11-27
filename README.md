@@ -184,7 +184,7 @@ Verified against `inputs/book.pdf` (SHA-256 `24d6d859...8baf0`):
 |---|---|
 | Source pages processed | `300 / 300` |
 | Source glyph disposition accounting | `590,443 / 590,443` accounted (`545,316` emitted, `2,997` combined, `42,130` intentionally excluded; **`0` pending, `0` unresolved**) |
-| Document structure | Front matter, Parts I–II, `12` chapters, `62` sections, `410` theorem-like environments, `116` proofs, `165` bibliography entries, `108` inference rules, `1` multi-column table |
+| Document structure | Front matter, Parts I–II, `12` chapters, `62` sections, `410` theorem-like environments, `116` proofs, `165` bibliography entries, `108` inference rules, `2` multi-column tables |
 | Semantic vector diagrams (`tikz-cd`) | `11 / 11` reconstructed |
 | Raster diagram local vector fallbacks | `130 / 130` emitted and reported separately (not counted as semantic reconstructions) |
 | Representative benchmark | `20 / 20` pages passed |

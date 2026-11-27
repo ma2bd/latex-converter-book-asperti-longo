@@ -390,10 +390,15 @@ def _extract_table_block(
                 cells[-1].append(it)
         return cells
 
-    # Find the line with 6 columns (or maximum columns >= 4) to anchor column boundaries
+    cell_mode = str(table_spec.get("cell_mode", "math"))
+    header_keywords = set(table_spec.get("column_headers", ["Environment", "Code", "Stack"]))
+
+    # Find the header or row line with the maximum tab-separated columns to anchor column x-starts
     anchor_cells: list[list[LineGlyph]] = []
     for _idx, ln in table_lines:
-        cs = split_cells(ln, gap_thr=10.0)
+        if ln.stripped_text.upper().startswith("BEFORE") and "AFTER" in ln.stripped_text.upper():
+            continue
+        cs = split_cells(ln, gap_thr=14.0)
         if len(cs) > len(anchor_cells):
             anchor_cells = cs
     ncols = max(1, len(anchor_cells))
@@ -412,27 +417,46 @@ def _extract_table_block(
         col_buckets: list[list[LineGlyph]] = [[] for _ in range(ncols)]
         for it in ln.items:
             if not it.glyph.char.strip():
-                it.glyph.mark(Disposition.EXCLUDED, "table_whitespace")
+                if cell_mode != "prose":
+                    it.glyph.mark(Disposition.EXCLUDED, "table_whitespace")
+                    continue
+                # In prose tables, keep interior spaces inside their column cell
+                cx = it.glyph.bbox.x0
+                col_i = 0
+                for ci in range(ncols):
+                    if cx >= col_starts[ci] - 12.0:
+                        col_i = ci
+                if col_buckets[col_i]:
+                    col_buckets[col_i].append(it)
+                else:
+                    it.glyph.mark(Disposition.EXCLUDED, "table_whitespace")
                 continue
             cx = it.glyph.bbox.x0
-            # Assign to rightmost column whose start <= cx + 8
+            # Assign to rightmost column whose start <= cx + 12
             col_i = 0
             for ci in range(ncols):
-                if cx >= col_starts[ci] - 10.0:
+                if cx >= col_starts[ci] - 12.0:
                     col_i = ci
             col_buckets[col_i].append(it)
+        for bucket in col_buckets:
+            while bucket and not bucket[-1].glyph.char.strip():
+                bucket.pop().glyph.mark(Disposition.EXCLUDED, "table_whitespace")
         row_strs: list[str] = []
-        is_header_row = any(
-            w in txt for w in ("Environment", "Code", "Stack")
-        )
+        is_header_row = ln.is_mostly_bold or any(w in txt for w in header_keywords)
         for bucket in col_buckets:
             if not bucket:
                 row_strs.append("")
                 continue
             sub_ln = VisualLine(ln.page, ln.baseline_y, ln.bbox, bucket)
             if is_header_row:
+                for it in bucket:
+                    it.glyph.mark(Disposition.EMITTED, "table_header")
+                from pdf2latex.fonts import escape_latex_text
+
+                row_strs.append(r"\textbf{" + escape_latex_text(sub_ln.stripped_text) + "}")
+            elif cell_mode == "prose":
                 segs, _ = parse_mixed_line(sub_ln, profile)
-                row_strs.append(r"\textbf{" + serialize_mixed_segments(segs).strip() + "}")
+                row_strs.append(serialize_mixed_segments(segs).strip())
             else:
                 node = parse_display_math_line(sub_ln, profile)
                 row_strs.append(f"${serialize_math_node(node).strip()}$")
