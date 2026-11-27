@@ -149,3 +149,41 @@ def test_bibtex_parsing_and_citation_linking() -> None:
         idx,
     )
     assert linked == [r"See \citet{MacLane1971} and \citet{Barr1985} for details."]
+
+
+def test_baseline_not_inverted_by_heavy_subscripts() -> None:
+    from pdf2latex.geometry import ScriptRole, build_visual_lines
+    from pdf2latex.profile import load_profile
+
+    # Simulate `= id_{G(c)}` where subscript `G(c)` (4 glyphs at y=103) outnumbers main `=id` (3 glyphs at y=100)
+    def g(ch: str, x: float, y: float, idx: int) -> Glyph:
+        return Glyph(
+            glyph_id=f"p001_g{idx:05d}",
+            page=1,
+            char=ch,
+            codepoint=ord(ch),
+            font="Times-Roman",
+            size=12.0,
+            flags=0,
+            bbox=BBox(x, y - 10.0, x + 6.0, y + 2.0),
+            origin_x=x,
+            baseline_y=y,
+            color=0,
+            render_order=idx,
+        )
+
+    glyphs = [
+        g("=", 100.0, 100.0, 1),
+        g("i", 108.0, 100.0, 2),
+        g("d", 114.0, 100.0, 3),
+        g("G", 120.0, 103.0, 4),
+        g("(", 126.0, 103.0, 5),
+        g("c", 132.0, 103.0, 6),
+        g(")", 138.0, 103.0, 7),
+    ]
+    lines = build_visual_lines(glyphs, page=1, profile=load_profile())
+    assert len(lines) == 1
+    assert lines[0].baseline_y == 100.0
+    roles = [(it.glyph.char, it.role) for it in lines[0].items]
+    assert roles[:3] == [("=", ScriptRole.MAIN), ("i", ScriptRole.MAIN), ("d", ScriptRole.MAIN)]
+    assert all(r == ScriptRole.SUB for _, r in roles[3:])

@@ -126,6 +126,41 @@ def build_visual_lines(
     def strip_y(s: list[Glyph]) -> float:
         return round(statistics.median(g.baseline_y for g in s), 2)
 
+    _MAIN_ANCHOR_STRONG = frozenset("=→⇒≅≡≤≥∀∃⊢λΣΠ")
+    _MAIN_ANCHOR_MED = frozenset("∈⊆⊂∪∩⊗⊕;:+-<>")
+
+    def _glyph_anchor_weight(g: Glyph) -> float:
+        w = 2.0 if g.size >= 11.5 else 1.0
+        if g.char in _MAIN_ANCHOR_STRONG:
+            w += 10.0
+        elif g.char in _MAIN_ANCHOR_MED:
+            w += 4.0
+        return w
+
+    def _pick_anchor_bin(cl_glyphs: list[Glyph], fallback_y: float) -> float:
+        bins: dict[float, list[Glyph]] = {}
+        leftmost_g: Glyph | None = None
+        for g in cl_glyphs:
+            if not g.char.strip() or g.codepoint in (0x02DA, 0x00B0):
+                continue
+            if leftmost_g is None or g.bbox.x0 < leftmost_g.bbox.x0:
+                leftmost_g = g
+            b = round(g.baseline_y * 2.0) / 2.0
+            bins.setdefault(b, []).append(g)
+        if not bins:
+            return fallback_y
+        leftmost_bin = round(leftmost_g.baseline_y * 2.0) / 2.0 if leftmost_g is not None else None
+
+        def bin_score(item: tuple[float, list[Glyph]]) -> tuple[float, int, float]:
+            by, gs = item
+            w = sum(_glyph_anchor_weight(g) for g in gs)
+            if leftmost_bin is not None and by == leftmost_bin:
+                w += 6.0
+            return (w, len(gs), -abs(by - fallback_y))
+
+        best_gs = max(bins.items(), key=bin_score)[1]
+        return round(statistics.median(g.baseline_y for g in best_gs), 2)
+
     for strip in strips:
         sy = strip_y(strip)
         if not clusters:
@@ -135,25 +170,8 @@ def build_visual_lines(
 
         prev_y = cluster_anchors[-1]
         if abs(sy - prev_y) <= tol:
-            # Check if this strip and previous cluster overlap horizontally at the EXACT SAME x
-            # (which would happen in stacked fractions/limits rather than inline scripts)
             clusters[-1].extend(strip)
-            # Recompute anchor as baseline of the most frequent (mode-like) non-space baseline
-            # in the cluster so a leading superscript doesn't drag the anchor upward!
-            by_bin: dict[float, int] = {}
-            for g in clusters[-1]:
-                if not g.char.strip():
-                    continue
-                # MacRoman ring (U+02DA) is shifted +3pt solely to center it; don't let it bias anchor
-                if g.codepoint == 0x02DA:
-                    continue
-                b = round(g.baseline_y * 2.0) / 2.0
-                weight = 2 if g.size >= 11.5 else 1
-                by_bin[b] = by_bin.get(b, 0) + weight
-            if by_bin:
-                # Pick highest-weight bin; tie-break by larger count then median y
-                best_y = max(by_bin.items(), key=lambda kv: (kv[1], -abs(kv[0] - prev_y)))[0]
-                cluster_anchors[-1] = best_y
+            cluster_anchors[-1] = _pick_anchor_bin(clusters[-1], prev_y)
         else:
             clusters.append(list(strip))
             cluster_anchors.append(sy)
@@ -161,23 +179,7 @@ def build_visual_lines(
     shift_thr = profile.script_shift_threshold
     lines: list[VisualLine] = []
     for cl, anchor_y in zip(clusters, cluster_anchors):
-        # Refine anchor_y cleanly using the largest-count non-ring baseline bin
-        bins: dict[float, list[Glyph]] = {}
-        for g in cl:
-            if not g.char.strip() or g.codepoint == 0x02DA:
-                continue
-            b = round(g.baseline_y * 2.0) / 2.0
-            bins.setdefault(b, []).append(g)
-        if bins:
-            # Prefer bin with most glyphs (weighted by font size >= 11.5)
-            def bin_score(item: tuple[float, list[Glyph]]) -> tuple[float, int]:
-                _y, gs = item
-                w = sum(2.0 if g.size >= 11.5 else 1.0 for g in gs)
-                return (w, len(gs))
-
-            anchor_y = round(
-                statistics.median(g.baseline_y for g in max(bins.items(), key=bin_score)[1]), 2
-            )
+        anchor_y = _pick_anchor_bin(cl, anchor_y)
 
         # Sort glyphs left-to-right deterministically; for stacked sub+sup at same x, sub before sup
         cl_sorted = sorted(cl, key=lambda g: (round(g.origin_x, 1), g.render_order))

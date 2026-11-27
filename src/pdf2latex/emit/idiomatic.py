@@ -206,21 +206,75 @@ def _find_top_level_relation(line: str) -> int | None:
     return None
 
 
+def _visible_math_len(s: str) -> int:
+    """Approximate printed character length of a LaTeX math fragment (ignoring macro overhead)."""
+    t = re.sub(r"\\text\{([^}]*)\}", r"\1", s)
+    t = re.sub(r"\\(?:mathbf|mathrm|cat|mathsf|mathcal)\{([^}]*)\}", r"\1", t)
+    t = re.sub(r"\\[A-Za-z]+", "X", t)
+    t = re.sub(r"[{}^_ ]", "", t)
+    return len(t)
+
+
+def _is_justification_line(ln: str) -> bool:
+    """True when a line inside a multi-line derivation is a prose justification (e.g. `\\text{by ...}`, `\\text{as ...}`)."""
+    st = ln.strip()
+    return bool(re.match(r"^\\text\{\s*(?:by|as|since|where|for|from|using|because)\b", st, re.IGNORECASE))
+
+
 def _convert_gather_to_align(block_lines: list[str]) -> list[str]:
-    """Convert a multi-line `gather*` derivation into an `align*` aligned on top-level relations."""
+    """Convert a multi-line `gather*` derivation into a clean `align*` only when alignment improves readability."""
     inner = block_lines[1:-1]
     if len(inner) < 2 or any("&" in ln for ln in inner):
         return block_lines
-    positions = [_find_top_level_relation(ln) for ln in inner]
-    if sum(1 for p in positions if p is not None) < 2:
+
+    positions: list[int | None] = []
+    for ln in inner:
+        if _is_justification_line(ln):
+            positions.append(None)
+        else:
+            positions.append(_find_top_level_relation(ln))
+
+    rel_count = sum(1 for p in positions if p is not None)
+    if rel_count < 2:
         return block_lines
 
-    aligned_inner: list[str] = []
-    for ln, pos in zip(inner, positions):
-        if pos is not None:
-            aligned_inner.append(ln[:pos] + "&" + ln[pos:])
+    # Check if this is a chained derivation (lines after line 0 start directly at a relation `=`, `\cong`, etc.)
+    cont_lines = sum(1 for p in positions[1:] if p == 0)
+    is_chained = cont_lines >= 1 and (rel_count >= len(inner) - 1 or cont_lines >= 2)
+
+    if is_chained:
+        lhs0_len = _visible_math_len(inner[0][: positions[0]]) if positions[0] is not None else 0
+        max_rhs_len = max(
+            (_visible_math_len(ln[p:]) for ln, p in zip(inner, positions) if p is not None),
+            default=0,
+        )
+        aligned_inner: list[str] = []
+        # Standard AMS pattern for long-LHS chained derivations: put `& LHS \\` on its own line so RHS stays centered
+        if positions[0] is not None and positions[0] > 0 and lhs0_len >= 26 and max_rhs_len >= 42:
+            lhs0 = inner[0][: positions[0]].rstrip()
+            rhs0 = inner[0][positions[0] :]
+            aligned_inner.append(f"& {lhs0} \\\\")
+            aligned_inner.append(f"&{rhs0}")
+            start_idx = 1
         else:
-            aligned_inner.append("&" + ln)
+            start_idx = 0
+        for ln, pos in zip(inner[start_idx:], positions[start_idx:]):
+            if pos is not None:
+                aligned_inner.append(ln[:pos] + "&" + ln[pos:])
+            elif _is_justification_line(ln):
+                aligned_inner.append(r"&\qquad " + ln.lstrip())
+            else:
+                aligned_inner.append("&" + ln)
+        return [r"\begin{align*}"] + aligned_inner + [r"\end{align*}"]
+
+    # Non-chained parallel equations: only align if almost all lines have a relation AND LHS lengths are balanced
+    if rel_count < len(inner):
+        return block_lines
+    lhs_lens = [_visible_math_len(ln[:p]) for ln, p in zip(inner, positions) if p is not None]
+    if not lhs_lens or max(lhs_lens) > 32 or (max(lhs_lens) - min(lhs_lens)) > 22:
+        return block_lines
+
+    aligned_inner = [ln[:pos] + "&" + ln[pos:] for ln, pos in zip(inner, positions) if pos is not None]
     return [r"\begin{align*}"] + aligned_inner + [r"\end{align*}"]
 
 

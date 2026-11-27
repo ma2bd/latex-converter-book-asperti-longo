@@ -140,7 +140,57 @@ def _render_blocks_to_latex(
             out.append("")
             open_env = None
 
+    def strip_blank_before_display() -> None:
+        """Remove blank lines between preceding prose and display math/diagrams so TeX never inserts empty paragraphs."""
+        # Walk back past `%` comment lines; if preceded by `""` after prose/env-start, remove that `""`.
+        idx = len(out) - 1
+        while idx >= 0 and out[idx].startswith("%"):
+            idx -= 1
+        if idx >= 1 and out[idx] == "":
+            prev = out[idx - 1].strip()
+            if prev and not prev.startswith(("\\section", "\\subsection", "\\chapter", "\\label", "\\end{")):
+                out.pop(idx)
+
+    def _extract_display_inner(tex: str) -> list[str]:
+        s = tex.strip()
+        if s.startswith(r"\[") and s.endswith(r"\]"):
+            body = s[2:-2].strip()
+            return [body] if body else []
+        if s.startswith(r"\begin{gather*}") and s.endswith(r"\end{gather*}"):
+            body = s[len(r"\begin{gather*}") : -len(r"\end{gather*}")].strip()
+            return [ln.rstrip("\\ ").strip() for ln in body.splitlines() if ln.strip()]
+        return [s]
+
+    # Coalesce immediately adjacent display_math blocks (including across page boundaries) into one gather* block
+    merged_blocks: list[LayoutBlock] = []
     for blk in blocks:
+        if (
+            blk.kind == "display_math"
+            and merged_blocks
+            and merged_blocks[-1].kind == "display_math"
+            and not merged_blocks[-1].has_qed
+        ):
+            prev_blk = merged_blocks[-1]
+            eqs = _extract_display_inner(prev_blk.latex) + _extract_display_inner(blk.latex)
+            if eqs:
+                new_tex = (
+                    "\\[\n" + eqs[0] + "\n\\]"
+                    if len(eqs) == 1
+                    else "\\begin{gather*}\n" + " \\\\\n".join(eqs) + "\n\\end{gather*}"
+                )
+                merged_blocks[-1] = LayoutBlock(
+                    kind="display_math",
+                    page=prev_blk.page,
+                    y0=prev_blk.y0,
+                    y1=blk.y1,
+                    bbox=prev_blk.bbox.union(blk.bbox),
+                    latex=new_tex,
+                    has_qed=prev_blk.has_qed or blk.has_qed,
+                )
+                continue
+        merged_blocks.append(blk)
+
+    for bi, blk in enumerate(merged_blocks):
         if blk.page != last_page:
             out.append(f"% --- Source PDF page {blk.page} ---")
             last_page = blk.page
@@ -291,15 +341,30 @@ def _render_blocks_to_latex(
             continue
 
         if blk.kind == "display_math":
-            close_list()
+            # Keep display math inside an open list item when the list continues right after!
+            nxt = merged_blocks[bi + 1] if bi + 1 < len(merged_blocks) else None
+            stays_in_list = open_list is not None and nxt is not None and nxt.kind == "list_item"
+            if not stays_in_list:
+                close_list()
+            strip_blank_before_display()
             out.append(blk.latex)
-            out.append("")
             if blk.has_qed and open_env == "proof":
                 close_env()
+            elif not stays_in_list:
+                # Omit blank line after display math if the next paragraph is a lowercase/punctuation continuation
+                is_cont = (
+                    nxt is not None
+                    and nxt.kind == "paragraph"
+                    and bool(nxt.latex)
+                    and (nxt.latex[0].islower() or nxt.latex[0] in ("(", ",", ";", "$"))
+                )
+                if not is_cont:
+                    out.append("")
             continue
 
         if blk.kind == "inference_rule":
             close_list()
+            strip_blank_before_display()
             chapter.inference_rule_count += len(blk.inference_rules)
             out.append(blk.latex)
             out.append("")
@@ -307,6 +372,7 @@ def _render_blocks_to_latex(
 
         if blk.kind == "vector_diagram":
             close_list()
+            strip_blank_before_display()
             chapter.vector_diagram_count += 1
             if blk.diagram is not None:
                 out.append(f"% Reconstructed vector diagram {blk.diagram.diagram_id} (source p. {blk.page})")
@@ -316,6 +382,7 @@ def _render_blocks_to_latex(
 
         if blk.kind == "raster_diagram" and blk.image is not None:
             close_list()
+            strip_blank_before_display()
             chapter.raster_diagram_count += 1
             out.append(
                 f"% Reconstructed 1-bit raster diagram {blk.image.image_id} -> tikz-cd (source p. {blk.page})"

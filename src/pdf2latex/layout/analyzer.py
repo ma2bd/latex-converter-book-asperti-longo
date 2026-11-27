@@ -105,6 +105,22 @@ _PROSE_STOPWORDS_IN_DISPLAY = {
     "such", "that", "arrow", "arrows", "connective", "connectives", "unary", "binary",
     "bynary", "where", "with", "when", "since", "from", "then", "this", "into", "have",
     "been", "which", "every", "some", "there", "here", "linear", "negation",
+    "abbreviation", "following", "diagram", "commutes", "defined", "category", "local",
+    "principal", "recursively", "enumerable", "monomials", "variables",
+}
+
+_PROSE_CLAUSE_WORDS = {
+    "the", "and", "for", "that", "this", "with", "from", "where", "then", "thus", "have",
+    "since", "are", "which", "also", "we", "is", "be", "by", "of", "to", "in", "on", "as",
+    "if", "or", "it", "not", "all", "can", "may", "use", "one", "has", "does", "set", "let",
+    "an", "at", "its", "our", "any", "but", "into", "onto", "over", "under",
+} | _PROSE_STOPWORDS_IN_DISPLAY
+
+_DISPLAY_MATH_ID_WHITELIST = {
+    "id", "Id", "dom", "cod", "Ob", "Mor", "Hom", "eval", "fst", "snd", "cur", "app",
+    "proj", "sup", "inf", "min", "max", "div", "nil", "cons", "push", "swap", "ex",
+    "nf", "FV", "Tp", "Term", "DOM", "COD", "COMP", "ID", "PROJ", "PR", "EN", "ER",
+    "assoc", "exch", "ins", "unit", "out", "in",
 }
 
 
@@ -118,19 +134,44 @@ def _is_display_math_line(line: VisualLine) -> bool:
         return False
     if line.dominant_size >= 13.5:
         return False
-    # Must be indented past normal left margin (~57pt), OR start directly with a relation (`=`, `≅`, `≡`, `≤`, `⇒`)
-    # at a smaller indent (e.g. multi-line derivation continuation `= a`, `= F(id, id) = id`)
+    # Must be indented past normal left margin (~57pt), OR start directly with a relation (`=`, `≅`, `≡`, `≤`, `≥`, `⇒`)
+    # at a smaller indent, OR be a short pure-math LHS line ending with `=` (e.g., `I ∘ Ω(k) =`).
     starts_with_rel = txt[0] in ("=", "\u2245", "\u2261", "\u2264", "\u2265", "\u21d2")
-    if line.x0 < (62.0 if starts_with_rel else 85.0):
+    ends_with_rel = txt[-1] in ("=", "\u2245", "\u2261") and len(txt) <= 45
+    if line.x0 < (54.0 if ends_with_rel else (62.0 if starts_with_rel else 85.0)):
         return False
-    # Exclude lines containing multi-letter English prose stopwords
-    words = [w for w in re.findall(r"[A-Za-z]+", txt) if len(w) >= 4]
-    if len(words) >= 5 or any(w.lower() in _PROSE_STOPWORDS_IN_DISPLAY for w in words):
+    # Detect prose words (2+ lowercase English words excluding known math identifiers)
+    raw_words = re.findall(r"[A-Za-z]+", txt)
+    words_ge4 = [w for w in raw_words if len(w) >= 4 and w not in _DISPLAY_MATH_ID_WHITELIST and not w.isupper()]
+    if len(words_ge4) >= 5 or any(w.lower() in _PROSE_STOPWORDS_IN_DISPLAY for w in words_ge4):
+        return False
+    # Count consecutive & total English prose words (handles short-word clauses like "we use the abbreviation ... for ...")
+    prose_run = 0
+    max_prose_run = 0
+    prose_total = 0
+    for w in raw_words:
+        wl = w.lower()
+        is_prose_w = (
+            w not in _DISPLAY_MATH_ID_WHITELIST
+            and not w.isupper()
+            and (wl in _PROSE_CLAUSE_WORDS or (len(w) >= 4 and w.islower()))
+        )
+        if is_prose_w:
+            prose_run += 1
+            prose_total += 1
+            if prose_run > max_prose_run:
+                max_prose_run = prose_run
+        else:
+            prose_run = 0
+    # Reject prose sentences/parenthetical remarks (unless it's a chained `= ...` continuation with a short tail)
+    if not starts_with_rel and (max_prose_run >= 3 or prose_total >= 5):
+        return False
+    if starts_with_rel and max_prose_run >= 4:
         return False
     # Count math indicators (symbol glyphs, scripts, =, ->, : , <, >)
     sym_cnt = sum(1 for it in line.items if it.glyph.is_symbol or it.role != ScriptRole.MAIN or it.glyph.codepoint == 0x02DA)
     op_cnt = sum(1 for ch in txt if ch in "=<>+-:")
-    return (sym_cnt >= 1 or op_cnt >= 2) and len(words) <= 4
+    return (sym_cnt >= 1 or op_cnt >= 2) and len(words_ge4) <= 4
 
 
 def _extract_underscore_bars(line: VisualLine) -> list[tuple[BBox, list[Glyph]]]:
@@ -832,7 +873,7 @@ def analyze_page_layout(
             while (
                 j < len(lines)
                 and j not in consumed_line_idxs
-                and lines[j].baseline_y - eq_lines[-1].baseline_y <= 24.0
+                and lines[j].baseline_y - eq_lines[-1].baseline_y <= 28.0
                 and _is_display_math_line(lines[j])
             ):
                 eq_lines.append(lines[j])

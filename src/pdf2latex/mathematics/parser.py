@@ -26,7 +26,7 @@ _COMMON_SHORT_ENGLISH = {
     "a", "A", "I", "an", "as", "at", "be", "by", "do", "go", "if", "in", "is",
     "it", "no", "of", "on", "or", "so", "to", "up", "us", "we",
     "If", "In", "Is", "It", "No", "Of", "On", "Or", "So", "To", "We", "By", "As", "At", "An",
-    "all", "and", "any", "are", "but", "can", "for", "has", "its", "let", "may", "not",
+    "all", "and", "any", "are", "but", "can", "def", "for", "has", "its", "let", "may", "not",
     "now", "one", "our", "out", "put", "say", "see", "set", "the", "two", "use", "via", "way", "who",
     "All", "And", "Any", "But", "For", "Let", "May", "Not", "Now", "One", "Our", "See", "Set", "The", "Two",
     "iff", "i.e.", "e.g.", "cf.", "etc.", "w.r.t.", "p.o.set", "p.o.sets", "l.u.b.", "g.l.b.",
@@ -269,7 +269,49 @@ def _build_math_sequence(glyphs: list[LineGlyph], profile: BookProfile) -> MathN
                 node: MathNode = IdentifierNode(word, style="sf", glyph_ids=[x.glyph_id for x in letters])
             elif g.is_bold:
                 node = IdentifierNode(word, style="bf", glyph_ids=[x.glyph_id for x in letters])
-            elif len(word) >= 2 and (word in _MATH_IDENTIFIERS or word in _COMMON_SHORT_ENGLISH or len(word) >= 4):
+            elif (
+                len(word) >= 2
+                and word not in _MATH_IDENTIFIERS
+                and (word.islower() or word in _COMMON_SHORT_ENGLISH)
+                and (word in _COMMON_SHORT_ENGLISH or len(word) >= 4)
+                and not (
+                    word in ("in", "out")
+                    and j < n
+                    and (
+                        glyphs[j].glyph.char in ("(", "'", '"', "\u2019", "\u201d")
+                        or glyphs[j].role != ScriptRole.MAIN
+                    )
+                )
+            ):
+                # Preserve surrounding spaces around English words inside display math via `\text{...}`
+                had_space_before = i > 0 and not glyphs[i - 1].glyph.char.strip()
+                had_space_after = j < n and not glyphs[j].glyph.char.strip()
+                pre_sp = " " if had_space_before else ""
+                post_sp = " " if had_space_after else ""
+                # Merge cleanly with an immediately preceding `\text{...}` node!
+                if (
+                    not g.underlined
+                    and nodes
+                    and isinstance(nodes[-1], SymbolNode)
+                    and nodes[-1].kind == "prose_in_math"
+                    and nodes[-1].latex.startswith(r"\text{")
+                    and nodes[-1].latex.endswith("}")
+                ):
+                    prev_inner = nodes[-1].latex[6:-1]
+                    join_sp = "" if (prev_inner.endswith(" ") or not pre_sp) else " "
+                    nodes[-1] = SymbolNode(
+                        r"\text{" + prev_inner + join_sp + word + post_sp + "}",
+                        kind="prose_in_math",
+                        glyph_ids=nodes[-1].glyph_ids + [x.glyph_id for x in letters],
+                    )
+                    i = j
+                    continue
+                node = SymbolNode(
+                    r"\text{" + pre_sp + word + post_sp + "}",
+                    kind="prose_in_math",
+                    glyph_ids=[x.glyph_id for x in letters],
+                )
+            elif len(word) >= 2 and (word in _MATH_IDENTIFIERS or len(word) >= 4):
                 node = IdentifierNode(word, style="rm", glyph_ids=[x.glyph_id for x in letters])
             else:
                 node = IdentifierNode(word, style="normal", glyph_ids=[x.glyph_id for x in letters])
