@@ -127,14 +127,16 @@ def serialize_mixed_segments(
     *,
     default_italic: bool = False,
 ) -> str:
-    """Serialize a sequence of prose TextSegments and InlineMathNodes into clean LaTeX."""
+    """Serialize a sequence of prose TextSegments and InlineMathNodes into clean, typographically sound LaTeX."""
     out: list[str] = []
     for seg in segments:
         if isinstance(seg, InlineMathNode):
             math_s = serialize_math_node(seg.expr).strip()
             if not math_s:
                 continue
-            # Ensure a clean space doesn't get swallowed if previous text ended with word char
+            # Ensure space before `$math$` if preceding text ended with an alphanumeric word or closing paren
+            if out and out[-1] and (out[-1][-1].isalnum() or out[-1][-1] in (")", "]")):
+                out.append(" ")
             out.append(f"${math_s}$")
         else:
             raw = seg.text
@@ -144,19 +146,36 @@ def serialize_mixed_segments(
             trail_sp = " " if len(raw) > 1 and raw[-1].isspace() else ""
             core = raw.strip()
             if not core:
-                out.append(" ")
+                if not out or not out[-1].endswith(" "):
+                    out.append(" ")
                 continue
-            esc = escape_latex_text(core)
-            if seg.underlined:
-                esc = f"\\underline{{{esc}}}"
-            if seg.bold and seg.italic and not default_italic:
-                esc = f"\\textbf{{\\textit{{{esc}}}}}"
-            elif seg.bold:
-                esc = f"\\textbf{{{esc}}}"
-            elif seg.italic and not default_italic:
-                esc = f"\\textit{{{esc}}}"
+            # Normalize spaced ASCII ellipsis `. . .` -> `\dots`
+            core_norm = re.sub(r"\.\s+\.\s+\.", "\u2026", core)
+            esc = escape_latex_text(core_norm)
+            # Never wrap pure punctuation (`,`, `.`, `;`, `:`) in `\textbf{...}` or `\textit{...}`
+            is_pure_punct = all(ch in ",.;:()[]{}-'\"`" for ch in core)
+            if not is_pure_punct:
+                if seg.underlined:
+                    esc = f"\\underline{{{esc}}}"
+                if seg.bold and seg.italic and not default_italic:
+                    esc = f"\\textbf{{\\textit{{{esc}}}}}"
+                elif seg.bold:
+                    esc = f"\\textbf{{{esc}}}"
+                elif seg.italic and not default_italic:
+                    esc = f"\\textit{{{esc}}}"
+            # Ensure space after `$math$` if this text starts with a word or `(` (not punctuation/hyphen-suffix)
+            if (
+                not lead_sp
+                and out
+                and out[-1].endswith("$")
+                and core[0] not in (",", ".", ";", ":", ")", "]", "}", "-", "'", "\u2019", '"', "\u201d", "?", "!")
+            ):
+                lead_sp = " "
             out.append(lead_sp + esc + trail_sp)
     res = "".join(out)
-    # Tidy double spaces
+    # Collapse redundant spaces and remove floating spaces before punctuation (`,`, `.`, `;`, `:`, `)`, `]`)
     res = re.sub(r"  +", " ", res)
+    res = re.sub(r" +([,.;:!?])(?=\s|$|\)|\]|''|\"|})", r"\1", res)
+    res = re.sub(r"\( +", "(", res)
+    res = re.sub(r" +\)", ")", res)
     return res

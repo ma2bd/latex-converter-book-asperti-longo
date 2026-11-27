@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 
 from pdf2latex.fonts import MappedKind, map_glyph
@@ -29,7 +30,25 @@ _COMMON_SHORT_ENGLISH = {
     "now", "one", "our", "out", "put", "say", "see", "set", "the", "two", "use", "via", "way", "who",
     "All", "And", "Any", "But", "For", "Let", "May", "Not", "Now", "One", "Our", "See", "Set", "The", "Two",
     "iff", "i.e.", "e.g.", "cf.", "etc.", "w.r.t.", "p.o.set", "p.o.sets", "l.u.b.", "g.l.b.",
-    "n.f.", "c.p.o.", "c.p.o.'s", "l.h.s.", "r.h.s.",
+    "n.f.", "c.p.o.", "c.p.o.'s", "l.h.s.", "r.h.s.", "r.e.",
+}
+
+_SIDE_COMMENT_STARTERS = {
+    "by", "where", "if", "for", "since", "via", "with", "when", "as", "and", "or",
+    "using", "from", "because", "assuming", "provided", "whenever",
+}
+
+_DOTTED_ABBREV_RE = re.compile(
+    r"^(?:i\.e\.|e\.g\.|w\.r\.t\.|l\.u\.b\.|g\.l\.b\.|c\.p\.o\.|p\.o\.set[s]?|r\.e\.|n\.f\.|l\.h\.s\.|r\.h\.s\.|cf\.|etc\.|def\.|N\.B\.|M\.I\.T\.)(?:'s|’s)?",
+    re.IGNORECASE,
+)
+
+# English words that can NEVER follow the indefinite article "a" — when "a" precedes one of these,
+# it is a mathematical variable ($a$), not the English article!
+_NOT_AFTER_ARTICLE_A = {
+    "and", "or", "to", "in", "is", "are", "be", "has", "have", "of", "for", "with", "via",
+    "iff", "then", "from", "by", "on", "at", "into", "onto", "that", "which", "such", "as",
+    "commutes", "satisfies", "represents", "defines", "gives", "yields", "maps", "takes",
 }
 
 _MATH_IDENTIFIERS = {
@@ -177,11 +196,27 @@ def _build_math_sequence(glyphs: list[LineGlyph], profile: BookProfile) -> MathN
 
         # Handle sub/superscripts attached to preceding base node
         if lg.role in (ScriptRole.SUB, ScriptRole.SUP):
+            # A standalone raised dot `.` is a centered dot operator `\cdot` (e.g. monoid `(A, \cdot)`)
+            if lg.role == ScriptRole.SUP and g.char == "." and (i + 1 >= n or glyphs[i + 1].role != ScriptRole.SUP):
+                g.mark(Disposition.EMITTED, "math_cdot")
+                nodes.append(SymbolNode(r"\cdot", kind="operator", glyph_ids=[g.glyph_id]))
+                i += 1
+                continue
             role = lg.role
             run: list[LineGlyph] = []
             while i < n and glyphs[i].role == role:
+                # Stop before raised `_` starting a `\multimap` (`__o`)
+                if glyphs[i].glyph.char == "_" and role == ScriptRole.SUP:
+                    k_mm = i
+                    while k_mm < n and glyphs[k_mm].glyph.char == "_" and glyphs[k_mm].role == ScriptRole.SUP:
+                        k_mm += 1
+                    if k_mm < n and glyphs[k_mm].glyph.char == "o" and glyphs[k_mm].glyph.bbox.x0 - glyphs[k_mm - 1].glyph.bbox.x1 <= 4.0:
+                        break
                 run.append(LineGlyph(glyph=glyphs[i].glyph, role=ScriptRole.MAIN, dy_from_baseline=0.0))
                 i += 1
+            if not run:
+                # Re-enter main loop to handle the multimap
+                continue
             script_expr = _build_math_sequence(run, profile)
             if not nodes:
                 base: MathNode = SequenceNode([])
@@ -303,15 +338,51 @@ def _build_math_sequence(glyphs: list[LineGlyph], profile: BookProfile) -> MathN
     return merged[0] if len(merged) == 1 else SequenceNode(merged)
 
 
+def _split_display_side_comment(
+    items: list[LineGlyph],
+) -> tuple[list[LineGlyph], list[LineGlyph]]:
+    """Split a display math line into (math_items, side_comment_items) when a wide tab gap
+    is followed by an English justification phrase (e.g. `by induction hypothesis`, `if ...`, `where ...`)."""
+    non_sp = [(idx, it) for idx, it in enumerate(items) if it.glyph.char.strip()]
+    if len(non_sp) < 4:
+        return items, []
+    for k in range(len(non_sp) - 1):
+        idx_a, a = non_sp[k]
+        idx_b, b = non_sp[k + 1]
+        gap = b.glyph.bbox.x0 - a.glyph.bbox.x1
+        if gap >= 5.5:
+            tail = items[idx_b:]
+            tail_txt = "".join(it.glyph.char for it in tail).strip()
+            words = re.findall(r"[A-Za-z]+", tail_txt)
+            if words and (
+                (gap >= 12.0 and words[0].lower() in _SIDE_COMMENT_STARTERS and (len(words) >= 2 or words[0].lower() in ("where", "if")))
+                or (words[0].lower() in ("by", "where", "since", "via") and len(words) >= 2)
+            ):
+                for gap_idx in range(idx_a + 1, idx_b):
+                    items[gap_idx].glyph.mark(Disposition.EXCLUDED, "math_side_comment_gap")
+                return items[: idx_a + 1], tail
+    return items, []
+
+
 def parse_display_math_line(
     line: VisualLine,
     profile: BookProfile,
     overbraces: list[OverbraceRegion] | None = None,
     overbrace_labels: dict[int, MathNode] | None = None,
 ) -> MathNode:
-    """Parse an entire VisualLine as a displayed mathematical expression, supporting overbraces."""
+    """Parse an entire VisualLine as a displayed mathematical expression, supporting overbraces and side comments."""
     if not overbraces:
-        return _build_math_sequence(line.items, profile)
+        math_items, side_items = _split_display_side_comment(line.items)
+        main_node = _build_math_sequence(math_items, profile)
+        if side_items:
+            from pdf2latex.mathematics.serializer import serialize_mixed_segments
+
+            side_line = VisualLine(line.page, line.baseline_y, line.bbox, side_items)
+            segs, _ = parse_mixed_line(side_line, profile)
+            side_tex = serialize_mixed_segments(segs).strip()
+            if side_tex:
+                return SequenceNode([main_node, SymbolNode(rf" \qquad \text{{{side_tex}}}", kind="symbol")])
+        return main_node
 
     # Split line.items into segments inside vs outside each OverbraceRegion
     sorted_obs = sorted(overbraces, key=lambda o: o.span_x0)
@@ -354,6 +425,35 @@ def parse_inference_rule_block(
         name=name_text.strip() if name_text else None,
         side_condition=side_text.strip() if side_text else None,
     )
+
+
+def _collect_trailing_scripts(items: list[LineGlyph], start: int) -> tuple[list[LineGlyph], int]:
+    """Collect immediately following SUB/SUP glyphs without eating trailing whitespace or a `\\multimap` (`__o`)."""
+    n = len(items)
+    j = start
+    scripts: list[LineGlyph] = []
+    while j < n and items[j].role in (ScriptRole.SUB, ScriptRole.SUP):
+        # Stop before raised `_` starting a `\multimap` (`__o`)
+        if items[j].glyph.char == "_" and items[j].role == ScriptRole.SUP:
+            k_mm = j
+            while k_mm < n and items[k_mm].glyph.char == "_" and items[k_mm].role == ScriptRole.SUP:
+                k_mm += 1
+            if k_mm < n and items[k_mm].glyph.char == "o" and items[k_mm].glyph.bbox.x0 - items[k_mm - 1].glyph.bbox.x1 <= 4.0:
+                break
+        # Stop before whitespace if next non-space glyph is back on MAIN baseline
+        if not items[j].glyph.char.strip():
+            k = j
+            while k < n and not items[k].glyph.char.strip():
+                k += 1
+            if k >= n or items[k].role == ScriptRole.MAIN:
+                break
+        scripts.append(items[j])
+        j += 1
+    # Never end a script slice with trailing whitespace
+    while scripts and not scripts[-1].glyph.char.strip():
+        scripts.pop()
+        j -= 1
+    return scripts, j
 
 
 def _tokenize_mixed_line(line: VisualLine, profile: BookProfile) -> list[_Atom]:
@@ -404,6 +504,29 @@ def _tokenize_mixed_line(line: VisualLine, profile: BookProfile) -> list[_Atom]:
             )
             i += 1
             continue
+
+        # Dotted prose abbreviations (`i.e.`, `e.g.`, `c.p.o.'s`, `l.u.b.'s`, `p.o.sets`, `w.r.t.`, `r.e.`, `n.f.`)
+        if lg.role == ScriptRole.MAIN and not g.is_symbol and g.char.isalpha():
+            lookahead = "".join(it.glyph.char for it in items[i : min(n, i + 12)])
+            m_abbr = _DOTTED_ABBREV_RE.match(lookahead)
+            if m_abbr:
+                abbr_len = len(m_abbr.group(0))
+                abbr_slice = items[i : i + abbr_len]
+                if all(it.role == ScriptRole.MAIN and not it.glyph.is_symbol for it in abbr_slice):
+                    atoms.append(
+                        _Atom(
+                            kind="word",
+                            x0=abbr_slice[0].glyph.bbox.x0,
+                            x1=abbr_slice[-1].glyph.bbox.x1,
+                            text=m_abbr.group(0),
+                            bold=g.is_bold,
+                            italic=g.is_italic,
+                            underlined=g.underlined,
+                            glyphs=[it.glyph for it in abbr_slice],
+                        )
+                    )
+                    i += abbr_len
+                    continue
 
         # Multi-glyph math operators: Apple PUA turnstile, ASCII |-, linear multimap —o
         if m.kind == MappedKind.PUA_TURNSTILE_LEFT and i + 1 < n and map_glyph(items[i + 1].glyph).kind == MappedKind.PUA_TURNSTILE_RIGHT:
@@ -506,12 +629,23 @@ def _tokenize_mixed_line(line: VisualLine, profile: BookProfile) -> list[_Atom]:
 
         # Symbol font or MacRoman ring / dagger -> math token (plus any attached scripts!)
         if g.is_symbol or m.requires_math or lg.role != ScriptRole.MAIN:
-            # Grab this glyph + any immediately following script glyphs
-            j = i + 1
-            sub_slice = [lg]
-            while j < n and items[j].role in (ScriptRole.SUB, ScriptRole.SUP):
-                sub_slice.append(items[j])
-                j += 1
+            # Standalone raised `.` is `\cdot`
+            if lg.role == ScriptRole.SUP and g.char == ".":
+                g.mark(Disposition.EMITTED, "math_cdot")
+                atoms.append(
+                    _Atom(
+                        kind="math",
+                        x0=g.bbox.x0,
+                        x1=g.bbox.x1,
+                        node=SymbolNode(r"\cdot", kind="operator", glyph_ids=[g.glyph_id]),
+                        glyphs=[g],
+                        force_math=True,
+                    )
+                )
+                i += 1
+                continue
+            scripts, j = _collect_trailing_scripts(items, i + 1)
+            sub_slice = [lg] + scripts
             node = _build_math_sequence(sub_slice, profile)
             atoms.append(
                 _Atom(
@@ -545,32 +679,30 @@ def _tokenize_mixed_line(line: VisualLine, profile: BookProfile) -> list[_Atom]:
             ):
                 run_lg.append(items[j])
                 j += 1
-            # Check for immediately attached scripts (sub/sup) or prime (`'` after 1-2 char identifier)
-            scripts: list[LineGlyph] = []
-            while j < n and items[j].role in (ScriptRole.SUB, ScriptRole.SUP):
-                scripts.append(items[j])
-                j += 1
             word = "".join(x.glyph.char for x in run_lg)
+            # Check for prime (`'` after 1-3 char identifier, e.g. `f'`, `g'`, `S'`) BEFORE trailing scripts
+            # so `g'^{-1}` stays a single unified ScriptNode instead of `g'{}^{-1}`!
+            prime_lg: list[LineGlyph] = []
             has_prime = False
             if (
-                not scripts
-                and len(word) <= 3
+                len(word) <= 3
                 and j < n
                 and items[j].role == ScriptRole.MAIN
                 and items[j].glyph.char in ("'", "\u2019")
                 and (j + 1 >= n or not items[j + 1].glyph.char.isalpha())
                 and word not in _COMMON_SHORT_ENGLISH
             ):
-                # Prime on short math identifier like f', a', S', c'
-                scripts.append(items[j])
+                prime_lg.append(items[j])
                 j += 1
                 has_prime = True
+            scripts, j = _collect_trailing_scripts(items, j)
+            all_scripts = prime_lg + scripts
 
             # Decide if forced math: scripts, prime, sans-serif constant, or underlined short identifier
             is_sans_const = g.is_sans and g.size <= 13.0 and word in profile.sans_serif_math_tokens
             is_ul_math = g.underlined and len(word) <= 4 and word.lower() not in ("if", "then", "else", "and", "or")
-            if scripts or is_sans_const or is_ul_math:
-                all_lg = run_lg + scripts
+            if all_scripts or is_sans_const or is_ul_math:
+                all_lg = run_lg + all_scripts
                 node = _build_math_sequence(all_lg, profile)
                 atoms.append(
                     _Atom(
@@ -584,7 +716,7 @@ def _tokenize_mixed_line(line: VisualLine, profile: BookProfile) -> list[_Atom]:
                         underlined=g.underlined,
                         glyphs=[x.glyph for x in all_lg],
                         force_math=True,
-                        has_script=bool(scripts) or has_prime,
+                        has_script=bool(all_scripts) or has_prime,
                     )
                 )
             else:
@@ -604,11 +736,7 @@ def _tokenize_mixed_line(line: VisualLine, profile: BookProfile) -> list[_Atom]:
             continue
 
         # Punctuation / math operator char (`=`, `+`, `<`, `>`, `:`, `(`, `)`, `[`, `]`, `,`, `.`, `_`, `~`, etc.)
-        j = i + 1
-        scripts_p: list[LineGlyph] = []
-        while j < n and items[j].role in (ScriptRole.SUB, ScriptRole.SUP):
-            scripts_p.append(items[j])
-            j += 1
+        scripts_p, j = _collect_trailing_scripts(items, i + 1)
         if scripts_p or g.char in ("=", "+", "<", ">", "~", "_", "\\"):
             all_lg = [lg] + scripts_p
             node = _build_math_sequence(all_lg, profile)
@@ -663,15 +791,19 @@ def _is_math_candidate_word(atom: _Atom, prev_a: _Atom | None, next_a: _Atom | N
     # Single-letter math variable
     if len(w) == 1 and w.isalpha():
         if w in ("a", "A", "I"):
-            # "a", "A", "I" are math only when adjacent to math symbols/operators/delimiters
-            # OR isolated with wide Word math spacing (`gap >= 5.0pt`) on both sides!
             if (prev_a and prev_a.force_math) or (next_a and next_a.force_math):
                 return True
-            if next_a and next_a.text in (":", ",", ")", "]", "}", "'"):
-                if prev_a is None or prev_a.text in ("(", "[", "{", ",", " "):
-                    # Only if not "a," in prose (rare) or next is ":"
-                    if next_a.text in (":", ")", "]", "}"):
-                        return True
+            # Grammatical rule: the English article "a"/"A" NEVER precedes `,`, `.`, `;`, `:`, `)`, `]`, `}`,
+            # nor words like `and`, `or`, `to`, `in`, `is`, `of`, `with`, `via`, etc.!
+            if next_a and (
+                next_a.text in (",", ".", ";", ":", ")", "]", "}", "'")
+                or next_a.text.lower() in _NOT_AFTER_ARTICLE_A
+            ):
+                if w == "I" and next_a.text.lower() in ("is", "are", "have", "can", "will", "would"):
+                    return False
+                return True
+            if prev_a and prev_a.text in ("(", "[", "{", ","):
+                return True
             return False
         # Any other single letter (b, c, d, f, g, h, m, n, p, q, r, s, t, x, y, z, B..Z)
         return True

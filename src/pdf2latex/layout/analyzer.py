@@ -33,12 +33,12 @@ _CHAPTER_RE = re.compile(r"^Chapter\s+(\d+)\s*$")
 _SUBSECTION_RE = re.compile(r"^(\d+\.\d+\.\d+)\.?\s+(.+)$")
 _SECTION_RE = re.compile(r"^(\d+\.\d+)\.?\s+(.+)$")
 _NUMBERED_THEOREM_RE = re.compile(
-    r"^(\d+\.\d+\.\d+)\.?\s+(Definition|Proposition|Lemma|Theorem|Corollary|Remark|Remarks|Example|Examples|Exercise|Exercises|Fact|Observation)\.?\s*(.*)$"
+    r"^(\d+\.\d+(?:\.\d+){1,2})\.?\s+(Definition|Proposition|Lemma|Theorem|Corollary|Remark|Remarks|Example|Examples|Exercise|Exercises|Fact|Observation)\.?\s*(.*)$"
 )
 _UNNUMBERED_ENV_RE = re.compile(
     r"^(Definition|Proposition|Lemma|Theorem|Corollary|Remark|Remarks|Example|Examples|Exercise|Exercises|Conventions|Notation|References|Note)\b[.:]?\s*(.*)$"
 )
-_PROOF_RE = re.compile(r"^Proof\.?\s*(.*)$")
+_PROOF_RE = re.compile(r"^Proof[.:]*\s*(.*)$")
 _LIST_ITEM_RE = re.compile(r"^([-–•]|\d+[.)]|i{1,3}v?[.)]|[a-d][.)]|\(\d+\))\s+(.+)$")
 _UNDERSCORE_RUN_RE = re.compile(r"_{4,}")
 
@@ -118,8 +118,10 @@ def _is_display_math_line(line: VisualLine) -> bool:
         return False
     if line.dominant_size >= 13.5:
         return False
-    # Must be indented past normal left margin (~57pt) or clearly centered
-    if line.x0 < 85.0:
+    # Must be indented past normal left margin (~57pt), OR start directly with a relation (`=`, `≅`, `≡`, `≤`, `⇒`)
+    # at a smaller indent (e.g. multi-line derivation continuation `= a`, `= F(id, id) = id`)
+    starts_with_rel = txt[0] in ("=", "\u2245", "\u2261", "\u2264", "\u2265", "\u21d2")
+    if line.x0 < (62.0 if starts_with_rel else 85.0):
         return False
     # Exclude lines containing multi-letter English prose stopwords
     words = [w for w in re.findall(r"[A-Za-z]+", txt) if len(w) >= 4]
@@ -204,9 +206,14 @@ def _extract_inference_rules(
 
     bar_rows.sort(key=lambda t: t[0])
 
+    # Track upper rules by their conclusion line index so stacked 2-story / 3-story
+    # proof trees (Chapters 5.5 and 8.4) compose into nested \inferrule trees!
+    conc_line_to_upper: dict[int, list[tuple[BBox, InferenceRuleNode, LayoutBlock]]] = {}
+
     for bar_y, entries in bar_rows:
         entries.sort(key=lambda e: e[0].x0)
-        # Find nearest visual line directly above bar_y (within 24pt) and directly below (within 26pt)
+        # Find nearest visual line directly above bar_y (within 26pt) and directly below (within 28pt).
+        # Crucially, allow above_idx to be the conclusion line of an upper inference rule!
         above_idx: int | None = None
         below_idx: int | None = None
         best_above_d = 999.0
@@ -214,54 +221,58 @@ def _extract_inference_rules(
 
         bar_line_idxs = {e[2] for e in entries if e[2] is not None}
         for idx, ln in enumerate(lines):
-            if idx in consumed_line_idxs or idx in bar_line_idxs:
+            if idx in bar_line_idxs:
                 continue
             dy = bar_y - ln.baseline_y
-            if 4.0 <= dy <= 26.0 and dy < best_above_d:
-                best_above_d = dy
-                above_idx = idx
+            if 4.0 <= dy <= 28.0 and dy < best_above_d:
+                if idx not in consumed_line_idxs or idx in conc_line_to_upper:
+                    best_above_d = dy
+                    above_idx = idx
             dy_below = ln.baseline_y - bar_y
             if 5.0 <= dy_below <= 28.0 and dy_below < best_below_d:
-                best_below_d = dy_below
-                below_idx = idx
+                if idx not in consumed_line_idxs:
+                    best_below_d = dy_below
+                    below_idx = idx
 
         if above_idx is None or below_idx is None:
             continue
 
-        # Check horizontal overlap between bars and above/below lines to avoid false positives (like page divider rules)
         above_line = lines[above_idx]
         below_line = lines[below_idx]
-        # Partition x-axis into columns for each bar on this row.
-        # Note: rule names sit to the LEFT of their bar, so give extra room on the left of bar bi>0
-        # (starting right after the previous bar's right edge) so right-column names stay with the right rule!
         bar_bounds: list[tuple[float, float]] = []
         for bi, (bb, _gs, _lidx) in enumerate(entries):
             left_lim = (entries[bi - 1][0].x1 + 12.0) if bi > 0 else 0.0
             right_lim = (bb.x1 + 12.0) if bi + 1 < len(entries) else 600.0
             bar_bounds.append((left_lim, right_lim))
 
-        # Check for rule names / side conditions sitting on the bar line itself (or slightly offset)
         bar_line = lines[next(iter(bar_line_idxs))] if bar_line_idxs else None
         parsed_rules: list[InferenceRuleNode] = []
+        parsed_rule_boxes: list[BBox] = []
+        absorbed_upper_blocks: set[int] = set()
         row_bb = entries[0][0]
+        upper_entries = conc_line_to_upper.get(above_idx, [])
 
         for bi, ((bb, bar_glyphs, _lidx), (x_left, x_right)) in enumerate(zip(entries, bar_bounds)):
             row_bb = row_bb.union(bb)
-            # Premises in above_line inside [max(x_left, bb.x0 - 40), min(x_right, bb.x1 + 40)]
+            span_lo = max(x_left, bb.x0 - 45.0)
+            span_hi = min(x_right, bb.x1 + 45.0)
+
+            conc_items = [
+                it for it in below_line.items if span_lo <= it.glyph.bbox.cx <= span_hi
+            ]
+            # Check if any upper rules' conclusions sit above this bar!
+            matched_uppers: list[tuple[BBox, InferenceRuleNode, LayoutBlock]] = [
+                u for u in upper_entries if u[0].x1 >= span_lo and u[0].x0 <= span_hi
+            ]
             prem_items = [
                 it
                 for it in above_line.items
-                if max(x_left, bb.x0 - 45.0) <= it.glyph.bbox.cx <= min(x_right, bb.x1 + 45.0)
+                if span_lo <= it.glyph.bbox.cx <= span_hi
+                and not any(u[0].x0 - 4.0 <= it.glyph.bbox.cx <= u[0].x1 + 4.0 for u in matched_uppers)
             ]
-            conc_items = [
-                it
-                for it in below_line.items
-                if max(x_left, bb.x0 - 45.0) <= it.glyph.bbox.cx <= min(x_right, bb.x1 + 45.0)
-            ]
-            if not conc_items and not prem_items:
+            if not conc_items and not prem_items and not matched_uppers:
                 continue
 
-            # Rule name to the left of the bar on bar_line (or within ±6pt of bar_y)
             name_str: str | None = None
             side_str: str | None = None
             name_glyphs: list[LineGlyph] = []
@@ -290,7 +301,6 @@ def _extract_inference_rules(
                 g.mark(Disposition.COMBINED, "inference_rule_bar")
 
             prem_slices = _split_premises_by_gap(prem_items, gap_thr=12.0)
-            # Mark any whitespace in prem/conc items as excluded
             for it in prem_items + conc_items:
                 if not it.glyph.char.strip():
                     it.glyph.mark(Disposition.EXCLUDED, "inference_whitespace")
@@ -302,35 +312,49 @@ def _extract_inference_rules(
                 name_text=name_str,
                 side_text=side_str,
             )
+            if matched_uppers:
+                # Merge upper InferenceRuleNodes with any standalone premise nodes in left-to-right order
+                ordered_prems: list[tuple[float, MathNode]] = [(u[0].x0, u[1]) for u in matched_uppers]
+                for p_sl, p_nd in zip(prem_slices, rule.premises):
+                    ordered_prems.append((p_sl[0].glyph.bbox.x0, p_nd))
+                ordered_prems.sort(key=lambda t: t[0])
+                rule.premises = [nd for _x, nd in ordered_prems]
+                for u_bb, _u_rule, u_blk in matched_uppers:
+                    row_bb = row_bb.union(u_bb)
+                    absorbed_upper_blocks.add(id(u_blk))
+
             parsed_rules.append(rule)
+            parsed_rule_boxes.append(bb)
 
         if parsed_rules:
+            # Remove upper LayoutBlocks that were nested inside this lower proof tree
+            if absorbed_upper_blocks:
+                rule_blocks = [rb for rb in rule_blocks if id(rb) not in absorbed_upper_blocks]
             consumed_line_idxs.add(above_idx)
             consumed_line_idxs.add(below_idx)
             consumed_line_idxs.update(bar_line_idxs)
-            # Mark any remaining unclaimed whitespace on consumed lines
             for cidx in (above_idx, below_idx, *bar_line_idxs):
                 for it in lines[cidx].items:
                     if it.glyph.disposition == Disposition.PENDING:
                         if not it.glyph.char.strip():
                             it.glyph.mark(Disposition.EXCLUDED, "inference_row_whitespace")
                         else:
-                            # E.g. stray label/side text on the above/below line
                             it.glyph.mark(Disposition.EMITTED, "inference_row_extra")
 
             row_bb = row_bb.union(above_line.bbox).union(below_line.bbox)
             latex_rules = r" \qquad ".join(serialize_math_node(r) for r in parsed_rules)
-            rule_blocks.append(
-                LayoutBlock(
-                    kind="inference_rule",
-                    page=above_line.page,
-                    y0=row_bb.y0,
-                    y1=row_bb.y1,
-                    bbox=row_bb,
-                    latex=f"\\[\n{latex_rules}\n\\]",
-                    inference_rules=parsed_rules,
-                )
+            new_blk = LayoutBlock(
+                kind="inference_rule",
+                page=above_line.page,
+                y0=row_bb.y0,
+                y1=row_bb.y1,
+                bbox=row_bb,
+                latex=f"\\[\n{latex_rules}\n\\]",
+                inference_rules=parsed_rules,
             )
+            rule_blocks.append(new_blk)
+            for r_bb, r_node in zip(parsed_rule_boxes, parsed_rules):
+                conc_line_to_upper.setdefault(below_idx, []).append((r_bb, r_node, new_blk))
 
     return rule_blocks, consumed_line_idxs
 
