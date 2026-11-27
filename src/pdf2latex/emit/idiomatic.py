@@ -1,0 +1,339 @@
+"""Idiomatic LaTeX stylistic & semantic transformations (`--style idiomatic`).
+
+Transforms structurally reconstructed LaTeX into publication-grade idiomatic LaTeX:
+  - Title Case chapter and section headings (preserving acronyms & math)
+  - Semantic category/operator macros (`\\cat{C}`, `\\id`, `\\dom`, `\\cod`, `\\Ob`, `\\Mor`, `\\eval`, etc.)
+  - Proper AMS morphism typing `\\colon` and big operators `\\bigcup` / `\\bigcap`
+  - Aligned multi-line derivations (`align*` on `&=`, `&\\cong`, `&\\equiv`, `&\\le`)
+  - Semantic `\\defined{...}` (emphasis + automatic `\\index{...}`) for bold defined terms inside definitions
+  - `cleveref` (`\\cref{...}`) cross-references and clean Latin abbreviation macros (`\\ie`, `\\eg`, `\\cf`)
+"""
+
+from __future__ import annotations
+
+import re
+
+_SMALL_TITLE_WORDS = {
+    "a", "an", "and", "as", "at", "by", "for", "from", "in", "into", "of",
+    "on", "or", "out", "over", "the", "to", "toward", "under", "up", "via", "with",
+}
+
+_PRESERVE_ACRONYMS = {
+    "CCC", "CCCs", "CCC's", "PER", "PERs", "PL", "CAM", "EN", "ER", "CPO", "CPOs",
+    "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X",
+}
+
+_CAT_MACRO_NAMES = {
+    "C", "D", "E", "K", "Set", "Cat", "Top", "Grp", "Rel", "EN", "PER", "Petri",
+    "pC", "pSet", "pPo", "pCPO", "pEN", "ER", "Graph", "CoMon", "pcD", "ED",
+    "Dom", "Alg", "Mon", "Pos", "CPO", "Coh", "Pfn", "Fam", "Mod", "Pre", "Sh",
+    "Stab", "Lin", "cMon", "CD", "PO", "Vect",
+}
+
+_MATH_OPERATOR_MACROS = {
+    "Ob": r"\Ob",
+    "Mor": r"\Mor",
+    "id": r"\id",
+    "dom": r"\dom",
+    "cod": r"\cod",
+    "eval": r"\eval",
+    "fst": r"\fst",
+    "snd": r"\snd",
+    "cur": r"\cur",
+    "app": r"\app",
+    "proj": r"\proj",
+    "nf": r"\nf",
+    "FV": r"\FV",
+    "Hom": r"\Hom",
+    "Nat": r"\Nat",
+    "Funct": r"\Funct",
+}
+
+
+def to_title_case(heading: str) -> str:
+    """Convert ALL-CAPS or inconsistent-case chapter/section titles to proper English Title Case,
+    preserving inline `$math$` spans, LaTeX control sequences (`\\textbf`, `\\emph`, etc.),
+    and technical acronyms (`CCC`, `PER`, `PL`, etc.)."""
+    # Split preserving `$...$` spans and LaTeX commands (`\textbf`, `\emph`, etc.) intact
+    parts = re.split(r"(\$[^$]+\$|\\[A-Za-z]+)", heading)
+    out_parts: list[str] = []
+    word_idx = 0
+    for part in parts:
+        if not part:
+            continue
+        if (part.startswith("$") and part.endswith("$")) or part.startswith("\\"):
+            out_parts.append(part)
+            if part.startswith("$"):
+                word_idx += 1
+            continue
+        tokens = re.split(r"(\s+)", part)
+        rebuilt: list[str] = []
+        after_colon = False
+        for tok in tokens:
+            if not tok or tok.isspace():
+                rebuilt.append(tok)
+                continue
+            # Preserve hyphenated parts individually (e.g. `TYPE-FREE` -> `Type-Free`, `PL-CATEGORIES` -> `PL-Categories`)
+            sub_words = tok.split("-")
+            cased_subs: list[str] = []
+            for si, sw in enumerate(sub_words):
+                core_m = re.match(r"^([^A-Za-z]*)([A-Za-z']+)(.*)$", sw)
+                if not core_m:
+                    cased_subs.append(sw)
+                    continue
+                pre, word, post = core_m.group(1), core_m.group(2), core_m.group(3)
+                # Preserve explicit acronyms
+                if word in _PRESERVE_ACRONYMS:
+                    cased_subs.append(sw)
+                elif word.upper() in _PRESERVE_ACRONYMS and len(word) <= 4 and word.upper() not in ("IN", "OR", "AS", "AT", "TO", "OF", "ON", "UP", "BY", "AN"):
+                    cased_subs.append(pre + word.upper() + post)
+                elif word_idx > 0 and si == 0 and not after_colon and word.lower() in _SMALL_TITLE_WORDS:
+                    cased_subs.append(pre + word.lower() + post)
+                else:
+                    # Handle `CCC's` -> `CCC's`, otherwise capitalize first letter
+                    if word.lower().endswith("'s") and word[:-2].upper() in _PRESERVE_ACRONYMS:
+                        cased_subs.append(pre + word[:-2].upper() + "'s" + post)
+                    else:
+                        cased_subs.append(pre + word[0].upper() + word[1:].lower() + post)
+            res_tok = "-".join(cased_subs)
+            after_colon = res_tok.endswith(":")
+            rebuilt.append(res_tok)
+            word_idx += 1
+        out_parts.append("".join(rebuilt))
+    return "".join(out_parts).strip()
+
+
+def _idiomatic_math_expr(expr: str) -> str:
+    """Rewrite a LaTeX math expression to use semantic macros, `\\colon`, and `\\bigcup`/`\\bigcap`."""
+    # 1. `\mathbf{C}` / `\mathbf{Set}` -> `\cat{C}` / `\cat{Set}` for known category names
+    def repl_cat(m: re.Match[str]) -> str:
+        name = m.group(1)
+        if name in _CAT_MACRO_NAMES:
+            return f"\\cat{{{name}}}"
+        return m.group(0)
+
+    s = re.sub(r"\\mathbf\{([A-Za-z]+)\}", repl_cat, expr)
+
+    # 2. `\mathrm{id}` -> `\id`, `\mathrm{dom}` -> `\dom`, etc.
+    def repl_op(m: re.Match[str]) -> str:
+        name = m.group(1)
+        macro = _MATH_OPERATOR_MACROS.get(name)
+        if macro:
+            return macro
+        return m.group(0)
+
+    s = re.sub(r"\\mathrm\{([A-Za-z]+)\}", repl_op, s)
+    # Ensure a space after newly inserted macros when immediately followed by a letter (e.g. `\id a`)
+    for macro in _MATH_OPERATOR_MACROS.values():
+        s = re.sub(re.escape(macro) + r"(?=[A-Za-z])", lambda _, mc=macro: mc + " ", s)
+
+    # 3. `\cup_{...}` -> `\bigcup_{...}` and `\cap_{...}` -> `\bigcap_{...}`
+    s = re.sub(r"\\cup(?=_\{)", r"\\bigcup", s)
+    s = re.sub(r"\\cap(?=_\{)", r"\\bigcap", s)
+
+    # 4. Morphism typing colon `f:a\to b` -> `f \colon a \to b`
+    # Apply only when `:` is NOT part of `:=` and is followed later in the same expression by `\to`
+    if r"\to" in s and ":=" not in s:
+        s = re.sub(r"(?<!:):(?!\s*=)(?=[^,;\]]*\\to\b)", lambda _: r" \colon ", s)
+        s = re.sub(r"  +", " ", s)
+
+    return s
+
+
+def _sanitize_index_key(term: str) -> str:
+    """Build a safe `makeindex` key without special characters (`!`, `@`, `|`, `"`, `$`, `\\`)."""
+    plain = re.sub(r"\$[^$]*\$", "", term)
+    plain = re.sub(r"\\[A-Za-z]+\{([^}]*)\}", r"\1", plain)
+    plain = re.sub(r"\\[A-Za-z]+", "", plain)
+    plain = re.sub(r'["!@|{}()\[\]]', "", plain)
+    plain = re.sub(r"\s+", " ", plain).strip(" ,.;:-")
+    return plain.lower()
+
+
+def _promote_defined_terms(line: str) -> str:
+    """Inside definition environments, convert bold defined phrases (`\\textbf{pullback}`) into `\\defined{pullback}`."""
+    def repl(m: re.Match[str]) -> str:
+        inner = m.group(1).strip()
+        # Skip single-letter category names, math-only bold, or very long sentences
+        if not inner or len(inner) < 3 or len(inner) > 45 or "$" in inner or "\\" in inner:
+            return m.group(0)
+        # Skip known category names like `\textbf{Set}`, `\textbf{Cat}`, `\textbf{EN}`
+        if inner in _CAT_MACRO_NAMES:
+            return f"$\\cat{{{inner}}}$"
+        idx_key = _sanitize_index_key(inner)
+        if not idx_key or len(idx_key) < 3:
+            return f"\\emph{{{inner}}}"
+        return f"\\defined{{{inner}}}\\index{{{idx_key}}}"
+
+    return re.sub(r"\\textbf\{([^}]+)\}", repl, line)
+
+
+def _find_top_level_relation(line: str) -> int | None:
+    """Return index of the first top-level (brace-depth 0) alignment relation in `line`, or None."""
+    depth = 0
+    i = 0
+    n = len(line)
+    tokens = (":=", "=", r"\cong", r"\equiv", r"\le", r"\ge", r"\Rightarrow", r"\iff")
+    while i < n:
+        ch = line[i]
+        if ch == "\\" and i + 1 < n:
+            # Check command tokens at depth 0
+            if depth == 0:
+                for tok in tokens:
+                    if tok.startswith("\\") and line.startswith(tok, i):
+                        end = i + len(tok)
+                        if end == n or not line[end].isalpha():
+                            return i
+            # Skip over escaped char or command name
+            j = i + 1
+            if line[j].isalpha():
+                while j < n and line[j].isalpha():
+                    j += 1
+            else:
+                j += 1
+            i = j
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth = max(0, depth - 1)
+        elif depth == 0:
+            if line.startswith(":=", i):
+                return i
+            if ch == "=" and (i == 0 or line[i - 1] not in ("<", ">", "!", ":")):
+                return i
+        i += 1
+    return None
+
+
+def _convert_gather_to_align(block_lines: list[str]) -> list[str]:
+    """Convert a multi-line `gather*` derivation into an `align*` aligned on top-level relations."""
+    inner = block_lines[1:-1]
+    if len(inner) < 2 or any("&" in ln for ln in inner):
+        return block_lines
+    positions = [_find_top_level_relation(ln) for ln in inner]
+    if sum(1 for p in positions if p is not None) < 2:
+        return block_lines
+
+    aligned_inner: list[str] = []
+    for ln, pos in zip(inner, positions):
+        if pos is not None:
+            aligned_inner.append(ln[:pos] + "&" + ln[pos:])
+        else:
+            aligned_inner.append("&" + ln)
+    return [r"\begin{align*}"] + aligned_inner + [r"\end{align*}"]
+
+
+def idiomatic_transform_lines(lines: list[str]) -> list[str]:
+    """Apply all deterministic idiomatic LaTeX upgrades to a chapter's LaTeX lines."""
+    # Flatten any multi-line body entries so environment start/end delimiters are always on their own lines
+    flat_lines: list[str] = []
+    for entry in lines:
+        flat_lines.extend(entry.split("\n"))
+    lines = flat_lines
+
+    out: list[str] = []
+    in_definition = False
+    in_display_math = False
+    in_tikzcd = False
+    i = 0
+    n = len(lines)
+
+    while i < n:
+        ln = lines[i]
+
+        # Collect gather* blocks for align* promotion
+        if ln.strip() == r"\begin{gather*}":
+            j = i + 1
+            while j < n and lines[j].strip() != r"\end{gather*}":
+                j += 1
+            if j < n:
+                blk = [_idiomatic_math_expr(x) if idx > 0 and idx < (j - i) else x for idx, x in enumerate(lines[i : j + 1])]
+                out.extend(_convert_gather_to_align(blk))
+                i = j + 1
+                continue
+
+        if ln.startswith(r"\begin{definition}"):
+            in_definition = True
+            out.append(ln)
+            i += 1
+            continue
+        if ln.startswith(r"\end{definition}"):
+            in_definition = False
+            out.append(ln)
+            i += 1
+            continue
+        if ln.strip().startswith(r"\begin{tikzcd}"):
+            in_tikzcd = True
+            out.append(ln)
+            i += 1
+            continue
+        if ln.strip() == r"\end{tikzcd}":
+            in_tikzcd = False
+            out.append(ln)
+            i += 1
+            continue
+        if ln.strip() == r"\[":
+            in_display_math = True
+            out.append(ln)
+            i += 1
+            continue
+        if ln.strip() == r"\]":
+            in_display_math = False
+            out.append(ln)
+            i += 1
+            continue
+
+        if ln.startswith("%") or ln.startswith(r"\label{"):
+            out.append(ln)
+            i += 1
+            continue
+
+        # Title Case headings
+        m_hdr = re.match(r"^(\\(?:chapter|section|subsection)\*?\{)(.*)(\})$", ln)
+        if m_hdr:
+            out.append(m_hdr.group(1) + to_title_case(m_hdr.group(2)) + m_hdr.group(3))
+            i += 1
+            continue
+
+        # Pure display math / tikzcd lines -> semantic math macros
+        if in_tikzcd:
+            # In tikz-cd, apply semantic operator/category macros without inserting `\colon`
+            s = re.sub(r"\\mathbf\{([A-Za-z]+)\}", lambda m: f"\\cat{{{m.group(1)}}}" if m.group(1) in _CAT_MACRO_NAMES else m.group(0), ln)
+            s = re.sub(r"\\mathrm\{([A-Za-z]+)\}", lambda m: _MATH_OPERATOR_MACROS.get(m.group(1), m.group(0)), s)
+            for macro in _MATH_OPERATOR_MACROS.values():
+                s = re.sub(re.escape(macro) + r"(?=[A-Za-z])", lambda _, mc=macro: mc + " ", s)
+            out.append(s)
+            i += 1
+            continue
+
+        if in_display_math:
+            # Wrap inference rule display lines in `mathpar` when standalone `\inferrule`
+            if r"\inferrule" in ln and out and out[-1].strip() == r"\[" and i + 1 < n and lines[i + 1].strip() == r"\]":
+                out[-1] = r"\begin{mathpar}"
+                out.append(_idiomatic_math_expr(ln))
+                out.append(r"\end{mathpar}")
+                in_display_math = False
+                i += 2
+                continue
+            out.append(_idiomatic_math_expr(ln))
+            i += 1
+            continue
+
+        # Mixed prose + inline math lines: split on `$...$` so prose transforms never touch math spans
+        segs = re.split(r"(\$[^$\n]+\$)", ln)
+        new_segs: list[str] = []
+        for seg in segs:
+            if seg.startswith("$") and seg.endswith("$") and len(seg) >= 2:
+                new_segs.append("$" + _idiomatic_math_expr(seg[1:-1]) + "$")
+            else:
+                p = _promote_defined_terms(seg) if in_definition else seg
+                p = re.sub(r"\bi\.e\.", r"\\ie{}", p)
+                p = re.sub(r"\be\.g\.", r"\\eg{}", p)
+                new_segs.append(p)
+        s = "".join(new_segs)
+
+        out.append(s)
+        i += 1
+
+    return out

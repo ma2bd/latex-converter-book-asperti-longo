@@ -42,6 +42,17 @@
   - `Compilation`: 2-pass `pdflatex` exits 0 (`253` compiled pages, `0` errors, `0` missing chars, `0` undefined refs).
   - `Determinism`: byte-identical LaTeX & vector fallback outputs across clean rebuilds.
 
+### Phase 7: Raster-to-`tikz-cd` Reconstruction & Idiomatic LaTeX Upgrade
+- **QuickDraw 72-dpi 1-bit raster diagram parser (`src/pdf2latex/diagrams/mac_bitmap_font.py`, `raster_parser.py`)**:
+  - Deterministically reconstructed **129 / 130** embedded 1-bit monochrome bitmap diagrams into editable `tikz-cd` code (140 / 141 total diagrams across the book; only 1 textless 3-line fan on p. 239 remains as a local vector fallback).
+  - Fixed raster `=` pairing (e.g., Example 3.2.2) so short parallel horizontal bars render as `=` inside arrow labels rather than spurious dashed arrows, and added adaptive `[column sep=huge]` for wide horizontal arrow labels.
+- **Idiomatic LaTeX edition (`--style idiomatic` default, `--style faithful` preserved)**:
+  - Native `amsthm` environments (`definition`, `proposition`, `lemma`, `theorem`, `corollary`, `example`, `remark`, `exercise`) with `cleveref` (`\cref`/`\Cref`) + `\AddToHook` `\crefalias` hooks for shared-counter accuracy (`252` smart cross-references).
+  - Proper Title Case headings preserving math spans and acronyms (`CCC`, `PER`, `PL`).
+  - Semantic math & prose macros (`\cat{...}` × 2,143, `\id` × 421, `\colon` × 1,286, `align*` × 247, `mathpar` × 80, `\defined{...}\index{...}` × 215 generating a compiled Subject Index via `makeindex`).
+  - Structural BibTeX parser (`src/pdf2latex/document/bibtex.py`) generating `bibliography.bib` (165 entries) compiled via `bibtex` (`plainnat`) with `77` clickable in-text `\citet{...}` links.
+  - Full compilation pipeline (`pdflatex` → `bibtex` → `makeindex` → 2× `pdflatex`) exits `0` (`240` pages, `0` errors, `0` missing chars, `0` undefined refs) for both `--style idiomatic` and `--style faithful`, with `identical=True` determinism across all `19` generated files and `9/9` unit & synthetic tests passing.
+
 ### Known Limitations & Open Items
-- **130 embedded 1-bit raster diagrams (81 pages)**: Stored in the source PDF as 72-dpi monochrome MacPaint/MacDraw bitmaps with no embedded PDF text glyphs or vector paths. They are faithfully preserved via deterministic locally generated vector PDF fallbacks and explicitly reported as `diagram_fallbacks` (not counted as semantic `tikz-cd` reconstructions). Future work could explore deterministic classical template-matching OCR for these bitmaps only if mathematical verification guarantees zero hallucination.
-- **Inline spacing & edge-case polish**: A few complex dense math lines (e.g., BNF grammars or rare single-letter variables in prose) can occasionally split or merge adjacent inline math spans slightly differently from hand-authored TeX while preserving full mathematical content.
+- **1 non-commutative raster figure (source p. 239)**: A textless 3-line fan figure with no labeled nodes or arrows is emitted as a deterministic local vector PDF fallback (`diagrams/fallback_p239_i01.pdf`) and reported separately from semantic `tikz-cd` reconstructions.
+- **Inline spacing & edge-case polish**: A few complex dense math lines or dense multi-arrow diagrams may benefit from targeted geometric refinements while remaining editable LaTeX/`tikz-cd` source.

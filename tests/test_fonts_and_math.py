@@ -90,3 +90,62 @@ def test_math_ast_serialization() -> None:
         name=r"(\to I)",
     )
     assert serialize_math_node(rule) == r"\inferrule[(\to I)]{\Gamma\vdash A}{\Gamma\vdash B}"
+
+
+def test_idiomatic_transformations() -> None:
+    from pdf2latex.emit.idiomatic import idiomatic_transform_lines, to_title_case
+
+    assert to_title_case("FUNCTORS AND NATURAL TRANSFORMATIONS") == "Functors and Natural Transformations"
+    assert to_title_case("FIXPOINT OPERATORS AND CCCs") == "Fixpoint Operators and CCCs"
+    assert to_title_case(r"\textbf{PART 2}: $\lambda$-CALCULUS") == r"\textbf{Part 2}: $\lambda$-Calculus"
+
+    lines = [
+        r"\begin{definition}",
+        r"A \textbf{pullback} in $\mathbf{C}$ has $\mathrm{id}_{a}$ and $f:a\to b$, i.e. a morphism.",
+        r"\end{definition}",
+        r"\begin{gather*}",
+        r"f \circ g = h \\",
+        r"g \circ k = m",
+        r"\end{gather*}",
+    ]
+    out = "\n".join(idiomatic_transform_lines(lines))
+    assert r"\defined{pullback}\index{pullback}" in out
+    assert r"\cat{C}" in out
+    assert r"\id_{a}" in out
+    assert r"f \colon a\to b" in out
+    assert r"\ie{}" in out
+    assert r"\begin{align*}" in out
+    assert r"f \circ g &= h \\" in out
+
+
+def test_bibtex_parsing_and_citation_linking() -> None:
+    from pdf2latex.document.bibtex import (
+        build_citation_index,
+        link_in_text_citations,
+        parse_bib_entry,
+        serialize_bibtex,
+    )
+
+    rec1 = parse_bib_entry(
+        "MacLane1971",
+        r"Mac Lane S. [1971] \textbf{Categories for the Working Mathematician}. Springer-Verlag.",
+        "Mac Lane S. [1971] Categories for the Working Mathematician. Springer-Verlag.",
+        295,
+    )
+    rec2 = parse_bib_entry(
+        "Barr1985",
+        r'Barr M., Wells C.F. [1985] "Toposes and Theories", \textbf{Grundlehren}, Springer.',
+        'Barr M., Wells C.F. [1985] "Toposes and Theories", Grundlehren, Springer.',
+        290,
+    )
+    bib_text = serialize_bibtex([rec1, rec2])
+    assert "@book{MacLane1971," in bib_text
+    assert "author = {Mac Lane, S.}," in bib_text
+    assert "author = {Barr, M. and Wells, C.F.}," in bib_text
+
+    idx = build_citation_index([rec1, rec2])
+    linked = link_in_text_citations(
+        ["See Mac Lane (1971) and Barr and Wells (1985) for details."],
+        idx,
+    )
+    assert linked == [r"See \citet{MacLane1971} and \citet{Barr1985} for details."]

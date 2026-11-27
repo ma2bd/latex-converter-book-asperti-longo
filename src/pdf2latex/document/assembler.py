@@ -5,6 +5,13 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
+from pdf2latex.document.bibtex import (
+    BibRecord,
+    build_citation_index,
+    link_in_text_citations,
+    parse_bib_entry,
+)
+from pdf2latex.emit.idiomatic import idiomatic_transform_lines, to_title_case
 from pdf2latex.layout import LayoutBlock, PageLayout
 from pdf2latex.model import RasterImage
 from pdf2latex.profile import BookProfile
@@ -55,10 +62,12 @@ class AssembledBook:
     intro_blocks: list[LayoutBlock] = field(default_factory=list)
     chapters: list[ChapterDoc] = field(default_factory=list)
     bib_entries: list[tuple[str, str, int]] = field(default_factory=list)  # (key, latex, page)
+    bib_records: list[BibRecord] = field(default_factory=list)
     defined_labels: dict[str, str] = field(default_factory=dict)  # (kind:num) -> label
     fallback_images: list[RasterImage] = field(default_factory=list)
     all_page_layouts: list[PageLayout] = field(default_factory=list)
     unresolved_refs: list[str] = field(default_factory=list)
+    style: str = "idiomatic"
 
 
 def _should_merge_cross_page(prev: LayoutBlock, nxt: LayoutBlock) -> bool:
@@ -106,12 +115,15 @@ def _render_blocks_to_latex(
     chapter: ChapterDoc,
     defined_labels: dict[str, str],
     fallback_images: list[RasterImage],
+    *,
+    style: str = "idiomatic",
 ) -> list[str]:
-    """Convert an ordered stream of LayoutBlocks within a chapter into idiomatic LaTeX lines."""
+    """Convert an ordered stream of LayoutBlocks within a chapter into idiomatic or faithful LaTeX lines."""
     out: list[str] = []
     open_env: str | None = None  # None, "proof", or formal theorem env name
     open_list: str | None = None  # None, "itemize", "enumerate"
     last_page = -1
+    idiomatic = style == "idiomatic"
 
     def close_list() -> None:
         nonlocal open_list
@@ -186,9 +198,17 @@ def _render_blocks_to_latex(
             chapter.theorem_count += 1
 
             is_formal = env_type in _FORMAL_STATEMENT_ENVS
-            tex_env = "bookformal" if is_formal else "bookremark"
-            out.append(f"\\begin{{{tex_env}}}{{{display_name}}}{{{num}}}")
-            out.append(f"\\label{{{lbl}}}")
+            if idiomatic:
+                tex_env = env_type if env_type in (
+                    "definition", "proposition", "lemma", "theorem", "corollary",
+                    "remark", "example", "exercise",
+                ) else "remark"
+                out.append(f"\\begin{{{tex_env}}}")
+                out.append(f"\\label{{{lbl}}}")
+            else:
+                tex_env = "bookformal" if is_formal else "bookremark"
+                out.append(f"\\begin{{{tex_env}}}{{{display_name}}}{{{num}}}")
+                out.append(f"\\label{{{lbl}}}")
             if blk.latex:
                 out.append(blk.latex)
             if blk.has_qed or not is_formal:
@@ -220,19 +240,30 @@ def _render_blocks_to_latex(
                 out.append("")
             else:
                 chapter.theorem_count += 1
-                out.append(f"\\begin{{bookunnumbered}}{{{title}}}")
-                if blk.latex:
-                    out.append(blk.latex)
-                out.append(r"\end{bookunnumbered}")
-                out.append("")
+                if idiomatic and env_key in (
+                    "example", "examples", "exercise", "exercises",
+                    "remark", "remarks", "notation", "conventions", "note",
+                ):
+                    star_env = f"{env_key}*"
+                    out.append(f"\\begin{{{star_env}}}")
+                    if blk.latex:
+                        out.append(blk.latex)
+                    out.append(f"\\end{{{star_env}}}")
+                    out.append("")
+                else:
+                    out.append(f"\\begin{{bookunnumbered}}{{{title}}}")
+                    if blk.latex:
+                        out.append(blk.latex)
+                    out.append(r"\end{bookunnumbered}")
+                    out.append("")
             continue
 
         if blk.kind == "list_item":
             marker = str(blk.meta.get("marker", "-"))
             is_bullet = marker in ("-", "–", "•")
             desired_list = "itemize" if is_bullet else "enumerate"
-            # If we are inside bookformal and encounter an upright non-italic list item, keep inside only if italic
-            if open_env == "bookformal" and not blk.is_italic_body:
+            # If we are inside a formal theorem/definition and encounter an upright non-italic list item, close it
+            if open_env in ("bookformal", "definition", "proposition", "lemma", "theorem", "corollary") and not blk.is_italic_body:
                 close_env()
             if open_list != desired_list:
                 close_list()
@@ -318,7 +349,7 @@ def _render_blocks_to_latex(
 
         if blk.kind == "paragraph":
             close_list()
-            if open_env == "bookformal" and not blk.is_italic_body:
+            if open_env in ("bookformal", "definition", "proposition", "lemma", "theorem", "corollary") and not blk.is_italic_body:
                 close_env()
             out.append(blk.latex)
             out.append("")
@@ -336,8 +367,13 @@ _CROSSREF_RE = re.compile(
 )
 
 
-def _resolve_cross_references(lines: list[str], defined_labels: dict[str, str]) -> list[str]:
-    """Replace unambiguous textual references with LaTeX \\ref{...} when target label exists."""
+def _resolve_cross_references(
+    lines: list[str],
+    defined_labels: dict[str, str],
+    *,
+    use_cleveref: bool = True,
+) -> list[str]:
+    """Replace unambiguous textual references with `\\cref{...}` (idiomatic) or `\\ref{...}` (faithful)."""
     resolved: list[str] = []
     for ln in lines:
         if ln.startswith("%") or ln.startswith("\\section") or ln.startswith("\\subsection") or ln.startswith("\\label"):
@@ -350,6 +386,9 @@ def _resolve_cross_references(lines: list[str], defined_labels: dict[str, str]) 
             key = f"{word.lower()}:{num}"
             lbl = defined_labels.get(key)
             if lbl:
+                if use_cleveref:
+                    cmd = r"\Cref" if word[0].isupper() else r"\cref"
+                    return f"{cmd}{{{lbl}}}"
                 return f"{word}~\\ref{{{lbl}}}"
             return m.group(0)
 
@@ -360,9 +399,11 @@ def _resolve_cross_references(lines: list[str], defined_labels: dict[str, str]) 
 def assemble_document(
     page_layouts: list[PageLayout],
     profile: BookProfile,
+    *,
+    style: str = "idiomatic",
 ) -> AssembledBook:
     """Assemble all analyzed PageLayouts into front matter, chapters, and bibliography."""
-    book = AssembledBook(all_page_layouts=page_layouts)
+    book = AssembledBook(all_page_layouts=page_layouts, style=style)
 
     # Flatten blocks in order and merge cross-page split paragraphs
     all_blocks: list[LayoutBlock] = []
@@ -403,13 +444,15 @@ def assemble_document(
             if blk.kind == "bib_entry":
                 key = _make_bib_key(blk.raw_text, bib_keys)
                 book.bib_entries.append((key, blk.latex, blk.page))
+                book.bib_records.append(parse_bib_entry(key, blk.latex, blk.raw_text, blk.page))
             continue
 
         if blk.kind == "chapter_heading":
             if cur_chap_num > 0:
                 chapter_blocks.append((cur_chap_num, cur_chap_title, cur_chap_page, cur_blocks))
             cur_chap_num = int(blk.meta.get("number", cur_chap_num + 1))
-            cur_chap_title = blk.latex or f"Chapter {cur_chap_num}"
+            raw_title = blk.latex or f"Chapter {cur_chap_num}"
+            cur_chap_title = to_title_case(raw_title) if style == "idiomatic" else raw_title
             cur_chap_page = blk.page
             cur_blocks = []
             continue
@@ -428,11 +471,19 @@ def assemble_document(
     for cnum, ctitle, cpage, cblks in chapter_blocks:
         part_num = 1 if cnum <= 7 else 2
         chap = ChapterDoc(number=cnum, part_number=part_num, title=ctitle, start_page=cpage)
-        chap.body_lines = _render_blocks_to_latex(cblks, chap, book.defined_labels, book.fallback_images)
+        chap.body_lines = _render_blocks_to_latex(
+            cblks, chap, book.defined_labels, book.fallback_images, style=style
+        )
         book.chapters.append(chap)
 
-    # Second pass: resolve cross-references cleanly across all chapters
+    # Second pass: resolve cross-references, link citations, and apply idiomatic transforms
+    cite_index = build_citation_index(book.bib_records) if style == "idiomatic" else {}
     for chap in book.chapters:
-        chap.body_lines = _resolve_cross_references(chap.body_lines, book.defined_labels)
+        chap.body_lines = _resolve_cross_references(
+            chap.body_lines, book.defined_labels, use_cleveref=(style == "idiomatic")
+        )
+        if style == "idiomatic":
+            chap.body_lines = link_in_text_citations(chap.body_lines, cite_index)
+            chap.body_lines = idiomatic_transform_lines(chap.body_lines)
 
     return book

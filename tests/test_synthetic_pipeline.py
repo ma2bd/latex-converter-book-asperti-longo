@@ -31,13 +31,14 @@ def test_synthetic_pdf_end_to_end_and_determinism(synthetic_math_pdf: Path, tmp_
     assert len(report.unresolved_glyphs) == 0
     assert len(report.math_issues) == 0
 
-    # 3. Structural & mathematical checks on generated chapter
+    # 3. Structural & mathematical checks on generated chapter (default idiomatic style)
     ch1_tex = (out_a / "chapters" / "ch01.tex").read_text(encoding="utf-8")
-    assert r"\chapter{SYNTHETIC CATEGORIES}" in ch1_tex
+    assert r"\chapter{Synthetic Categories}" in ch1_tex
     assert r"\section{Basic Objects and Morphisms}" in ch1_tex
-    assert r"\begin{bookformal}{Definition}{1.1.1}" in ch1_tex
+    assert r"\begin{definition}" in ch1_tex
     assert r"\begin{proof}" in ch1_tex
     assert r"\underline{" in ch1_tex
+    assert r"\begin{mathpar}" in ch1_tex
     assert r"\inferrule" in ch1_tex
     assert r"\vdash" in ch1_tex
     assert r"_{a}" in ch1_tex
@@ -53,6 +54,22 @@ def test_synthetic_pdf_end_to_end_and_determinism(synthetic_math_pdf: Path, tmp_
     assert comp.compiled_pages >= 1
     assert len(comp.errors) == 0
     assert len(comp.missing_chars) == 0
+
+
+def test_synthetic_pdf_faithful_style(synthetic_math_pdf: Path, tmp_path: Path) -> None:
+    out_f = tmp_path / "out_faithful"
+    book_f = run_pipeline(synthetic_math_pdf, out_f, clean=True, style="faithful")
+    report = validate_book(book_f, tex_dir=out_f)
+    assert report.pending_glyphs_count == 0
+    assert len(report.math_issues) == 0
+
+    ch1_tex = (out_f / "chapters" / "ch01.tex").read_text(encoding="utf-8")
+    assert r"\chapter{SYNTHETIC CATEGORIES}" in ch1_tex
+    assert r"\begin{bookformal}{Definition}{1.1.1}" in ch1_tex
+
+    comp = compile_latex(out_f / "main.tex", passes=2)
+    assert comp.success is True, f"Faithful compile errors: {comp.errors}"
+    assert len(comp.errors) == 0
 
 
 def test_header_footer_provenance_and_exclusion(synthetic_math_pdf: Path) -> None:

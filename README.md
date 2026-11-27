@@ -24,7 +24,7 @@ This repository distributes **original conversion software only**. It does **not
 ## Requirements
 
 - **Python**: `>= 3.11` (developed and pinned on CPython 3.12 via [requirements.lock](requirements.lock))
-- **TeX distribution**: TeX Live with `pdflatex` and standard packages (`amsmath`, `amssymb`, `amsthm`, `mathtools`, `tikz`, `tikz-cd`, `booktabs`, `enumitem`, `geometry`, `fancyhdr`, `hyperref`, `cleveref`). If `mathpartir` is installed it is used automatically; otherwise a built-in semantic `\inferrule` macro is provided in the generated preamble.
+- **TeX distribution**: TeX Live with `pdflatex`, `bibtex`, `makeindex`, and standard packages (`amsmath`, `amssymb`, `amsthm`, `mathtools`, `tikz`, `tikz-cd`, `booktabs`, `enumitem`, `geometry`, `fancyhdr`, `makeidx`, `natbib`, `xcolor`, `hyperref`, `cleveref`, `microtype`). Optional packages (`newtxtext`/`newtxmath`, `mathpartir`) are enabled automatically via `\IfFileExists` with clean built-in fallbacks (`lmodern`, semantic `\inferrule` / `mathpar`).
 
 ---
 
@@ -87,9 +87,20 @@ build/latex/
 ├── chapters/
 │   └── ch01.tex ... ch12.tex
 ├── diagrams/
-│   └── fallback_p*.pdf       # deterministic local vector fallbacks for 1-bit raster diagrams
-└── bibliography.tex
+│   └── fallback_p239_i01.pdf # deterministic local vector fallback for textless non-commutative figure
+└── bibliography.bib          # genuine BibTeX database (or bibliography.tex in --style faithful mode)
 ```
+
+### Output Styles (`--style idiomatic` vs `--style faithful`)
+
+By default (`--style idiomatic`), the emitter produces modern, publication-grade LaTeX:
+- **Standard `amsthm` environments** (`definition`, `proposition`, `lemma`, `theorem`, `corollary`, `example`, `remark`, `exercise`) with automatic hierarchical numbering and `cleveref` (`\cref`/`\Cref`) cross-references.
+- **Title Case headings** (preserving math spans and acronyms such as `CCC`, `PER`, `PL`).
+- **Semantic macros & environments**: `\cat{C}`, `\id`, `\dom`, `\cod`, `\Ob`, `\Mor`, `\eval`, `\fst`, `\snd`, `\cur`, `\app`, `\colon` morphism typing, `\bigcup`/`\bigcap`, `align*` multi-line derivations, `mathpar` inference rules, `\ie`/`\eg`, and `\defined{...}\index{...}` generating a back-of-book **Subject Index** via `makeindex`.
+- **Genuine BibTeX (`bibliography.bib`)** compiled via `bibtex` (`natbib` `plainnat`) with clickable in-text `\citet{...}` links.
+- **Modern typography**: `microtype`, `newtxtext`/`newtxmath` (fallback `lmodern`), and subtle `MidnightBlue` hyperlinks.
+
+Pass `--style faithful` to preserve the original 1991 typography (`bookformal` fixed numbering, ALL-CAPS chapter headings, raw `thebibliography`).
 
 Machine-readable and human-readable validation reports are written to `build/reports/coverage.json` and `build/reports/coverage.md`.
 
@@ -98,8 +109,11 @@ Machine-readable and human-readable validation reports are written to `build/rep
 ## Command-Line Interface
 
 ```bash
-# Full build with strict exit-code checking (nonzero exit on unresolved/pending glyphs or syntax issues)
+# Full build (idiomatic LaTeX default) with strict exit-code checking
 .venv/bin/python -m pdf2latex build inputs/book.pdf --out build/latex --clean --strict
+
+# Faithful 1991-style build (preserving exact original numbering and ALL-CAPS chapter headings)
+.venv/bin/python -m pdf2latex build inputs/book.pdf --style faithful --out build/latex_faithful --clean --strict
 
 # Reconstruct specific pages or a single chapter (1..12)
 .venv/bin/python -m pdf2latex build inputs/book.pdf --pages 75,79,85,89,91 --out build/sample
@@ -108,7 +122,7 @@ Machine-readable and human-readable validation reports are written to `build/rep
 # Dump normalized geometric PageIR JSON for selected pages
 .venv/bin/python -m pdf2latex extract inputs/book.pdf --pages 75 --out build/ir
 
-# Compile generated LaTeX deterministically (SOURCE_DATE_EPOCH=0)
+# Compile generated LaTeX deterministically (pdflatex -> bibtex -> makeindex -> 2x pdflatex, SOURCE_DATE_EPOCH=0)
 .venv/bin/python -m pdf2latex compile build/latex/main.tex
 
 # Render layout bounding-box diagnostic overlay PNG for local inspection
@@ -183,15 +197,16 @@ Verified against `inputs/book.pdf` (SHA-256 `24d6d859...8baf0`):
 | Check | Measured Result |
 |---|---|
 | Source pages processed | `300 / 300` |
-| Source glyph disposition accounting | `590,443 / 590,443` accounted (`545,316` emitted, `2,997` combined, `42,130` intentionally excluded; **`0` pending, `0` unresolved**) |
-| Document structure | Front matter, Parts I–II, `12` chapters, `62` sections, `410` theorem-like environments, `116` proofs, `165` bibliography entries, `108` inference rules, `2` multi-column tables |
+| Source glyph disposition accounting | `590,443 / 590,443` accounted (`545,828` emitted, `3,710` combined, `40,905` intentionally excluded; **`0` pending, `0` unresolved**) |
+| Document structure | Front matter, Parts I–II, `12` chapters, `62` sections, `429` theorem-like environments (`amsthm`), `116` proofs, `165` BibTeX entries (`77` `\citet` links), `215` indexed defined terms (`makeindex`), `99` inference rules (`80` `mathpar`), `2` multi-column tables |
+| Semantic idiomatic upgrades | `252` `\cref`/`\Cref` links, `2,143` `\cat{...}`, `421` `\id`, `1,286` `\colon`, `247` `align*` derivations |
 | Semantic vector diagrams (`tikz-cd`) | `11 / 11` reconstructed |
 | Semantic 1-bit raster diagrams (`tikz-cd`) | `129 / 130` reconstructed deterministically from QuickDraw 72-dpi bitmaps |
 | Diagram local vector fallbacks | `1 / 130` (textless 3-line fan on source p. 239; reported separately) |
 | Representative benchmark | `20 / 20` pages passed |
-| LaTeX compilation (2-pass `pdflatex`) | Exit `0`, `240` pages, `0` errors, `0` missing characters, `0` undefined references |
+| LaTeX compilation (`pdflatex` + `bibtex` + `makeindex`) | Exit `0`, `240` pages, `0` errors, `0` missing characters, `0` undefined references (both `--style idiomatic` and `--style faithful`) |
 | Byte-for-byte determinism | `identical=True` across all `19` generated files |
-| Synthetic test suite (`pytest`) | `6 / 6` passed |
+| Synthetic & unit test suite (`pytest`) | `9 / 9` passed |
 
 ## Known Limitations
 

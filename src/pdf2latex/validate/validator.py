@@ -199,33 +199,48 @@ def validate_book(
 
 
 def compile_latex(main_tex: Path, passes: int = 2) -> CompilationResult:
-    """Compile generated main.tex deterministically using pdflatex with SOURCE_DATE_EPOCH=0."""
+    """Compile generated main.tex deterministically using pdflatex (+ bibtex & makeindex when present)."""
     env = os.environ.copy()
     env["SOURCE_DATE_EPOCH"] = "0"
     env["FORCE_SOURCE_DATE"] = "1"
-    # Ensure TeX bin directory is on PATH on macOS
     if "/Library/TeX/texbin" not in env.get("PATH", ""):
         env["PATH"] = f"/Library/TeX/texbin:{env.get('PATH', '')}"
 
-    cmd = [
+    pdf_cmd = [
         "pdflatex",
         "-interaction=nonstopmode",
         "-halt-on-error",
         main_tex.name,
     ]
-    last_rc = 0
-    for _ in range(passes):
-        proc = subprocess.run(
-            cmd,
-            cwd=main_tex.parent,
-            env=env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        last_rc = proc.returncode
-        if last_rc != 0:
-            break
+    stem = main_tex.stem
+    work_dir = main_tex.parent
+
+    # Pass 1: pdflatex
+    proc = subprocess.run(pdf_cmd, cwd=work_dir, env=env, capture_output=True, text=True, check=False)
+    last_rc = proc.returncode
+
+    if last_rc == 0:
+        # Run bibtex if bibliography.bib exists and .aux references \bibdata
+        aux_path = work_dir / f"{stem}.aux"
+        bib_path = work_dir / "bibliography.bib"
+        ran_aux_tool = False
+        if bib_path.exists() and aux_path.exists() and r"\bibdata" in aux_path.read_text(encoding="latin1", errors="replace"):
+            subprocess.run(["bibtex", stem], cwd=work_dir, env=env, capture_output=True, text=True, check=False)
+            ran_aux_tool = True
+
+        # Run makeindex if .idx exists and is non-empty
+        idx_path = work_dir / f"{stem}.idx"
+        if idx_path.exists() and idx_path.stat().st_size > 0:
+            subprocess.run(["makeindex", idx_path.name], cwd=work_dir, env=env, capture_output=True, text=True, check=False)
+            ran_aux_tool = True
+
+        # Remaining passes to resolve TOC, \cref, \citet, and index page numbers
+        rem_passes = max(passes - 1, 2 if ran_aux_tool else 1)
+        for _ in range(rem_passes):
+            proc = subprocess.run(pdf_cmd, cwd=work_dir, env=env, capture_output=True, text=True, check=False)
+            last_rc = proc.returncode
+            if last_rc != 0:
+                break
 
     log_path = main_tex.with_suffix(".log")
     log_text = log_path.read_text(encoding="latin1", errors="replace") if log_path.exists() else ""

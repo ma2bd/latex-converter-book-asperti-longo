@@ -67,6 +67,7 @@ def run_pipeline(
     pages: list[int] | None = None,
     profile_dir: Path | None = None,
     clean: bool = False,
+    style: str = "idiomatic",
 ) -> AssembledBook:
     if clean and out_dir.exists():
         shutil.rmtree(out_dir)
@@ -77,7 +78,7 @@ def run_pipeline(
         page_layouts = [analyze_page_layout(ir, profile, pdf_doc=doc) for ir in page_irs]
     finally:
         doc.close()
-    book = assemble_document(page_layouts, profile)
+    book = assemble_document(page_layouts, profile, style=style)
     emit_latex_project(book, pdf_path, out_dir)
     return book
 
@@ -103,6 +104,7 @@ def main(argv: list[str] | None = None) -> int:
     p_bld.add_argument("--report-dir", type=Path, default=Path("build/reports"))
     p_bld.add_argument("--pages", type=str, default=None)
     p_bld.add_argument("--chapter", type=int, default=None)
+    p_bld.add_argument("--style", choices=["idiomatic", "faithful"], default="idiomatic")
     p_bld.add_argument("--clean", action="store_true")
     p_bld.add_argument("--strict", action="store_true")
 
@@ -118,6 +120,7 @@ def main(argv: list[str] | None = None) -> int:
     p_val.add_argument("--report-dir", type=Path, default=Path("build/reports"))
     p_val.add_argument("--pages", type=str, default=None)
     p_val.add_argument("--chapter", type=int, default=None)
+    p_val.add_argument("--style", choices=["idiomatic", "faithful"], default="idiomatic")
     p_val.add_argument("--strict", action="store_true")
 
     # benchmark
@@ -129,6 +132,7 @@ def main(argv: list[str] | None = None) -> int:
         default=DEFAULT_PROFILE_DIR / "benchmark.yaml",
     )
     p_bmk.add_argument("--out", type=Path, default=Path("build/benchmark"))
+    p_bmk.add_argument("--style", choices=["idiomatic", "faithful"], default="idiomatic")
 
     # check-determinism
     p_det = sub.add_parser("check-determinism", help="Run pipeline twice into clean dirs and verify byte-identical outputs.")
@@ -136,6 +140,7 @@ def main(argv: list[str] | None = None) -> int:
     p_det.add_argument("--out-a", type=Path, default=Path("build/det_a"))
     p_det.add_argument("--out-b", type=Path, default=Path("build/det_b"))
     p_det.add_argument("--pages", type=str, default=None)
+    p_det.add_argument("--style", choices=["idiomatic", "faithful"], default="idiomatic")
 
     # viz-page
     p_viz = sub.add_parser("viz-page", help="Render layout bounding-box diagnostic overlay for a page.")
@@ -158,7 +163,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "build":
         pages = parse_page_spec(args.pages, args.chapter)
-        book = run_pipeline(args.pdf, args.out, pages=pages, clean=args.clean)
+        book = run_pipeline(args.pdf, args.out, pages=pages, clean=args.clean, style=args.style)
         report = validate_book(book, tex_dir=args.out)
         json_p, md_p = write_coverage_reports(report, args.report_dir)
         print(
@@ -189,7 +194,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "validate":
         pages = parse_page_spec(args.pages, args.chapter)
-        book = run_pipeline(args.pdf, args.out, pages=pages, clean=True)
+        book = run_pipeline(args.pdf, args.out, pages=pages, clean=True, style=args.style)
         comp = compile_latex(args.out / "main.tex", passes=2)
         report = validate_book(book, tex_dir=args.out, compilation=comp)
         json_p, md_p = write_coverage_reports(report, args.report_dir)
@@ -215,7 +220,7 @@ def main(argv: list[str] | None = None) -> int:
 
         spec = yaml.safe_load(args.profile.read_text(encoding="utf-8"))
         b_pages = [int(e["pdf_page"]) for e in spec.get("benchmark_pages", [])]
-        book = run_pipeline(args.pdf, args.out, pages=b_pages, clean=True)
+        book = run_pipeline(args.pdf, args.out, pages=b_pages, clean=True, style=args.style)
         res = run_benchmark(book, args.profile)
         print(f"Benchmark: {res['passed']}/{res['total']} pages passed.")
         for p in res["pages"]:
@@ -226,8 +231,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "check-determinism":
         pages = parse_page_spec(args.pages, None)
-        run_pipeline(args.pdf, args.out_a, pages=pages, clean=True)
-        run_pipeline(args.pdf, args.out_b, pages=pages, clean=True)
+        run_pipeline(args.pdf, args.out_a, pages=pages, clean=True, style=args.style)
+        run_pipeline(args.pdf, args.out_b, pages=pages, clean=True, style=args.style)
         res = check_determinism(args.out_a, args.out_b)
         print(f"Determinism: identical={res['identical']}, files_compared={res['files_compared']}")
         for d in res["diffs"][:20]:

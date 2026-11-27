@@ -367,15 +367,16 @@ def _assemble_dashed_arrows(
         group = [candidates[k] for k in comp_idxs]
         has_head = any(k == "head" for _, _, k in group)
         dash_cnt = sum(1 for _, _, k in group if k in ("dash_h", "dash_v", "dash_d", "dot"))
-        # Need >= 3 collinear pieces, OR >= 2 pieces with an explicit arrowhead!
-        if not (dash_cnt >= 3 or (has_head and dash_cnt >= 1)):
+        # Require >= 4 dashes/dots when no arrowhead is present (avoids turning a 2-bar `=` into a dashed arrow!),
+        # or >= 2 pieces with an explicit arrowhead.
+        if not (dash_cnt >= 4 or (has_head and dash_cnt >= 1)):
             continue
 
         all_pts = [pt for _, c, _ in group for pt in c.pts]
         xs = [p[1] for p in all_pts]
         ys = [p[0] for p in all_pts]
         span = math.hypot(max(xs) - min(xs), max(ys) - min(ys))
-        if span < 14.0:
+        if span < (14.0 if has_head else 24.0):
             continue
 
         # Find two farthest centers among group components
@@ -535,8 +536,9 @@ def _format_token_latex(glyphs: list[_RGlyph]) -> str:
         ("Mor", r"\mathrm{Mor}"),
     ):
         res = res.replace(raw_w, tex_w)
-    # Wrap standalone `in` before bold category (`in\mathbf{C}`) cleanly
-    res = re.sub(r"\bin(?=\\mathbf\{)", r"\\text{in }", res)
+    # Wrap standalone `in` before bold category (`in\mathbf{C}`) cleanly with math spacing
+    res = re.sub(r"(?<=.)\bin(?=\\mathbf\{)", r"\\text{ in }", res)
+    res = re.sub(r"^\bin(?=\\mathbf\{)", r"\\text{ in }", res)
     res = re.sub(r"\bin(?=_\{)", r"\\mathrm{in}", res)
     return res
 
@@ -670,9 +672,35 @@ def parse_raster_diagram(doc: pymupdf.Document, image: RasterImage) -> RasterDia
     # Step 3: Assemble dashed/dotted arrows from remaining dash_comps + head_comps + free_dots
     dashed_arrows, used_dash_ids = _assemble_dashed_arrows(rem_dash_comps, head_comps, free_dots)
 
-    # Any remaining horizontal dash not absorbed into a dashed arrow is `-`, tiny vertical/diag `1x2`/`2x2` is prime `'`
+    # Any remaining horizontal dashes not absorbed into a dashed arrow:
+    # Pair stacked parallel horizontal bars (`2..5px` apart, same x) into `=`!
+    rem_horiz = [
+        c for c in rem_dash_comps
+        if id(c) not in used_dash_ids and c.spec is not None and c.spec.kind == "dash_h" and c.w <= 9
+    ]
+    used_eq_dash: set[int] = set()
+    for ia, ca in enumerate(rem_horiz):
+        if id(ca) in used_eq_dash:
+            continue
+        for cb in rem_horiz[ia + 1 :]:
+            if id(cb) in used_eq_dash:
+                continue
+            if abs(ca.cx - cb.cx) <= 2.5 and 1.5 <= abs(ca.cy - cb.cy) <= 5.0:
+                used_eq_dash.add(id(ca))
+                used_eq_dash.add(id(cb))
+                rglyphs.append(
+                    _RGlyph(
+                        float(min(ca.x0, cb.x0)),
+                        float(min(ca.y0, cb.y0)),
+                        float(max(ca.x1, cb.x1)),
+                        float(max(ca.y1, cb.y1)),
+                        "=",
+                        "glyph",
+                    )
+                )
+                break
     for c in rem_dash_comps:
-        if id(c) not in used_dash_ids and c.spec is not None:
+        if id(c) not in used_dash_ids and id(c) not in used_eq_dash and c.spec is not None:
             if c.spec.kind == "dash_h" and c.w <= 7:
                 rglyphs.append(_RGlyph(float(c.x0), float(c.y0), float(c.x1), float(c.y1), "-", "glyph"))
             elif c.spec.latex == "'" or (c.w <= 2 and c.h <= 3):
@@ -943,7 +971,14 @@ def parse_raster_diagram(doc: pymupdf.Document, image: RasterImage) -> RasterDia
                 cells.append(" ".join(parts))
             row_lines.append("  " + " & ".join(cells))
 
-        tikzcd_blocks.append("\\begin{tikzcd}\n" + " \\\\\n".join(row_lines) + "\n\\end{tikzcd}")
+        has_wide_horiz_label = any(
+            nodes[e["dst"]][0] == nodes[e["src"]][0]
+            and nodes[e["dst"]][1] != nodes[e["src"]][1]
+            and len(e["label"]) >= 12
+            for e in edges
+        )
+        cd_opt = "[column sep=huge]" if has_wide_horiz_label else ""
+        tikzcd_blocks.append(f"\\begin{{tikzcd}}{cd_opt}\n" + " \\\\\n".join(row_lines) + "\n\\end{tikzcd}")
         total_nodes += len(nodes)
         total_edges += len(edges)
 
