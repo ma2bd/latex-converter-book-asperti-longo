@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
-from pdf2latex.fonts import MappedKind, map_glyph
+from pdf2latex.fonts import MappedKind, escape_latex_text, map_glyph
 from pdf2latex.geometry import LineGlyph, OverbraceRegion, ScriptRole, VisualLine
 from pdf2latex.mathematics.ast import (
     IdentifierNode,
@@ -657,16 +657,153 @@ def _split_display_side_comment(
     return items, []
 
 
+_LEADING_TAG_FORBIDDEN_NEXT = frozenset(
+    "=≅≡≤≥≠⇒⇔→°˚∘+-×⊗∈⊂⊆,;.)]}"
+)
+
+
+def _split_display_leading_tag(
+    items: list[LineGlyph],
+    profile: BookProfile,
+) -> tuple[str | None, list[LineGlyph]]:
+    """Split a geometrically separated leading equation tag (e.g. `β).   eval = f`, `(→β)   ...`,
+    `(†)   ...`, `(axiom)   ...`) from a display math line and return `(tag_latex, body_items)`.
+
+    Outer tag delimiters (`(`, `)`, `.`) and the horizontal gap after the tag are explicitly marked
+    `EXCLUDED`, while inner tag glyphs are mapped/emitted normally to preserve 100% glyph accounting.
+    """
+    non_sp = [(idx, it) for idx, it in enumerate(items) if it.glyph.char.strip()]
+    if len(non_sp) < 4:
+        return None, items
+
+    first_idx, first_it = non_sp[0]
+    first_ch = first_it.glyph.char
+    inner_start_idx: int | None = None
+    inner_end_idx: int | None = None
+    delim_idxs: list[int] = []
+    end_k: int | None = None
+
+    if first_ch == "(":
+        # Shape A: parenthesized tag `(...)` (optionally followed by `.`)
+        close_k: int | None = None
+        for k in range(1, min(len(non_sp) - 1, 15)):
+            ch = non_sp[k][1].glyph.char
+            if ch == "(":
+                break
+            if ch == ")":
+                close_k = k
+                break
+        if close_k is not None and close_k >= 2:
+            close_idx = non_sp[close_k][0]
+            end_k = close_k
+            delim_idxs = [first_idx, close_idx]
+            if (
+                close_k + 1 < len(non_sp)
+                and non_sp[close_k + 1][1].glyph.char == "."
+                and non_sp[close_k + 1][1].glyph.bbox.x0 - non_sp[close_k][1].glyph.bbox.x1 < 5.0
+            ):
+                end_k = close_k + 1
+                delim_idxs.append(non_sp[end_k][0])
+            inner_start_idx = first_idx + 1
+            inner_end_idx = close_idx
+    elif re.match(r"^[α-ωΑ-Ω]$", first_ch):
+        # Shape B: Greek letter + `).` or `) .` (e.g. `β).   eval = f`, `η) .  Λ = h`)
+        if (
+            non_sp[1][1].glyph.char == ")"
+            and non_sp[1][1].glyph.bbox.x0 - first_it.glyph.bbox.x1 < 5.0
+        ):
+            end_k = 1
+            delim_idxs = [non_sp[1][0]]
+            if (
+                len(non_sp) >= 4
+                and non_sp[2][1].glyph.char == "."
+                and non_sp[2][1].glyph.bbox.x0 - non_sp[1][1].glyph.bbox.x1 < 6.0
+            ):
+                # Also mark any spaces between `)` and `.`
+                for sp_i in range(non_sp[1][0] + 1, non_sp[2][0]):
+                    delim_idxs.append(sp_i)
+                end_k = 2
+                delim_idxs.append(non_sp[2][0])
+            inner_start_idx = first_idx
+            inner_end_idx = non_sp[1][0]
+
+    if end_k is None or inner_start_idx is None or inner_end_idx is None or end_k + 2 >= len(non_sp):
+        return None, items
+
+    end_idx, end_it = non_sp[end_k]
+    nxt_idx, nxt_it = non_sp[end_k + 1]
+    gap = nxt_it.glyph.bbox.x0 - end_it.glyph.bbox.x1
+    if gap < 5.0:
+        return None, items
+
+    inner_items = items[inner_start_idx:inner_end_idx]
+    inner_txt = "".join(it.glyph.char for it in inner_items).strip()
+    if not inner_txt or len(inner_txt) > 14:
+        return None, items
+    # Reject tuples `(h',k')`, prose remarks `(Notation: ...)`, `(Informally, ...)`, and equations inside parens
+    if any(ch in inner_txt for ch in (",", ":", "=")):
+        return None, items
+
+    rest_first = nxt_it.glyph.char
+    if rest_first in _LEADING_TAG_FORBIDDEN_NEXT:
+        return None, items
+    rest_txt = "".join(it.glyph.char for it in items[nxt_idx:]).strip()
+    if re.match(r"^(?:and|or)\b", rest_txt):
+        return None, items
+
+    # Mark leading whitespace before tag, outer delimiters, and horizontal gap after tag
+    for sp_i in range(0, first_idx):
+        items[sp_i].glyph.mark(Disposition.EXCLUDED, "math_whitespace")
+    for d_i in delim_idxs:
+        items[d_i].glyph.mark(Disposition.EXCLUDED, "math_leading_tag_delim")
+    for g_i in range(end_idx + 1, nxt_idx):
+        items[g_i].glyph.mark(Disposition.EXCLUDED, "math_leading_tag_gap")
+
+    # Format tag as plain text (e.g. `\tag{axiom}`, `\tag{1}`, `\tag{swap}`) when purely upright ASCII,
+    # or as math (`\tag{$\beta$}`, `\tag{$\to\beta$}`, `\tag{$\dagger$}`, `\tag{$*$}`) otherwise.
+    inner_non_sp = [it for it in inner_items if it.glyph.char.strip()]
+    is_plain_text = bool(inner_non_sp) and all(
+        it.role == ScriptRole.MAIN
+        and "Symbol" not in it.glyph.font
+        and re.match(r"^[A-Za-z0-9.-]$", it.glyph.char)
+        for it in inner_non_sp
+    )
+    if is_plain_text:
+        for it in inner_items:
+            if it.glyph.char.strip():
+                it.glyph.mark(Disposition.EMITTED, "math_leading_tag")
+            else:
+                it.glyph.mark(Disposition.EXCLUDED, "math_whitespace")
+        tag_tex = escape_latex_text(inner_txt)
+    else:
+        from pdf2latex.mathematics.serializer import serialize_math_node
+
+        tag_node = _build_math_sequence(inner_items, profile)
+        tag_math = serialize_math_node(tag_node).strip()
+        tag_tex = f"${tag_math}$" if tag_math else ""
+
+    if not tag_tex:
+        return None, items
+    return tag_tex, items[nxt_idx:]
+
+
 def parse_display_math_line(
     line: VisualLine,
     profile: BookProfile,
     overbraces: list[OverbraceRegion] | None = None,
     overbrace_labels: dict[int, MathNode] | None = None,
+    allow_tag: bool = False,
 ) -> MathNode:
-    """Parse an entire VisualLine as a displayed mathematical expression, supporting overbraces and side comments."""
+    """Parse an entire VisualLine as a displayed mathematical expression, supporting overbraces,
+    leading equation tags (`\\tag{...}`), and trailing side comments."""
     if not overbraces:
-        math_items, side_items = _split_display_side_comment(line.items)
+        work_items = line.items
+        tag_tex: str | None = None
+        if allow_tag:
+            tag_tex, work_items = _split_display_leading_tag(work_items, profile)
+        math_items, side_items = _split_display_side_comment(work_items)
         main_node = _build_math_sequence(math_items, profile)
+        parts: list[MathNode] = [main_node]
         if side_items:
             from pdf2latex.mathematics.serializer import serialize_mixed_segments
 
@@ -674,8 +811,10 @@ def parse_display_math_line(
             segs, _ = parse_mixed_line(side_line, profile)
             side_tex = serialize_mixed_segments(segs).strip()
             if side_tex:
-                return SequenceNode([main_node, SymbolNode(rf" \qquad \text{{{side_tex}}}", kind="symbol")])
-        return main_node
+                parts.append(SymbolNode(rf" \qquad \text{{{side_tex}}}", kind="symbol"))
+        if tag_tex:
+            parts.append(SymbolNode(rf" \tag{{{tag_tex}}}", kind="symbol"))
+        return parts[0] if len(parts) == 1 else SequenceNode(parts)
 
     # Split line.items into segments inside vs outside each OverbraceRegion
     sorted_obs = sorted(overbraces, key=lambda o: o.span_x0)

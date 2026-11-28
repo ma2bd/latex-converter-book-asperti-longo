@@ -178,6 +178,14 @@ def _rewrite_set_comprehensions(expr: str) -> str:
 
 def _idiomatic_math_expr(expr: str) -> str:
     """Rewrite a LaTeX math expression to use semantic macros, `\\colon`, `\\mid`, and `\\bigcup`/`\\bigcap`."""
+    # Preserve any trailing `\tag{...}` (with optional `\\` line break) intact so symbols inside
+    # the tag (e.g. `\tag{$\to\beta$}`) do not interfere with `\colon` detection on the equation body.
+    tag_suffix = ""
+    m_tag = re.search(r"(\s*\\tag\{(?:[^{}]|\{[^{}]*\})*\}(?:\s*\\\\)?\s*)$", expr)
+    if m_tag:
+        tag_suffix = m_tag.group(1)
+        expr = expr[: m_tag.start()]
+
     # 1. `\mathbf{C}` / `\mathbf{Set}` -> `\cat{C}` / `\cat{Set}` for known category names
     def repl_cat(m: re.Match[str]) -> str:
         name = m.group(1)
@@ -231,6 +239,9 @@ def _idiomatic_math_expr(expr: str) -> str:
 
     # 4d. Ensure separation before inline justification `\text{by ...}` / `\text{as ...}` in display equations
     s = re.sub(r"(?<!\\qquad )(?<!\\quad )(?<=[^\s{])\\text\{\s*(by|as|since|where)\b", r" \\qquad \\text{\1", s)
+    # 4e. Latin abbreviations accidentally left in math mode (`i.e.`, `i. e.`, `e.g.`, `e. g.`) -> `\ie{}` / `\eg{}`
+    s = re.sub(r"\bi\.\s*e\.", r"\\ie{}", s)
+    s = re.sub(r"\be\.\s*g\.", r"\\eg{}", s)
 
     # 5. Set comprehensions `\{ x / P(x) \}` and `\{ x | P(x) \}` -> `\{ x \mid P(x) \}`
     s = _rewrite_set_comprehensions(s)
@@ -241,7 +252,7 @@ def _idiomatic_math_expr(expr: str) -> str:
         s = re.sub(r"(?<!:):(?!\s*=)(?=[^,;\]]*\\to\b)", lambda _: r" \colon ", s)
         s = re.sub(r"  +", " ", s)
 
-    return s
+    return s + tag_suffix
 
 
 def _sanitize_index_key(term: str) -> str:
@@ -328,7 +339,8 @@ def _find_top_level_relation(line: str) -> int | None:
 
 def _visible_math_len(s: str) -> int:
     """Approximate printed character length of a LaTeX math fragment (ignoring macro overhead)."""
-    t = re.sub(r"\\text\{([^}]*)\}", r"\1", s)
+    t = re.sub(r"\\tag\{(?:[^{}]|\{[^{}]*\})*\}", "", s)
+    t = re.sub(r"\\text\{([^}]*)\}", r"\1", t)
     t = re.sub(r"\\(?:mathbf|mathrm|cat|mathsf|mathcal)\{([^}]*)\}", r"\1", t)
     t = re.sub(r"\\[A-Za-z]+", "X", t)
     t = re.sub(r"[{}^_ ]", "", t)
@@ -554,8 +566,8 @@ def idiomatic_transform_lines(lines: list[str]) -> list[str]:
                 p = re.sub(r"\b([UX])x\1\b", lambda m: f"${m.group(1)}\\times {m.group(1)}$", p)
                 p = _promote_defined_terms(p) if (in_definition and not in_tabular) else p
                 p = re.sub(r"\\textbf\{\[\s*\]\}", lambda _: r"$[\,]$", p)
-                p = re.sub(r"\bi\.e\.", r"\\ie{}", p)
-                p = re.sub(r"\be\.g\.", r"\\eg{}", p)
+                p = re.sub(r"\bi\.\s*e\.", r"\\ie{}", p)
+                p = re.sub(r"\be\.\s*g\.", r"\\eg{}", p)
                 new_segs.append(p)
         # Insert non-breaking tie `~` between short prepositions (`in`, `of`, `to`, `on`, `over`, `from`, `by`, `at`, `as`, `for`)
         # and an immediately following short math symbol (e.g. `in $\cat{C}$` -> `in~$\cat{C}$`, `of $X$` -> `of~$X$`)

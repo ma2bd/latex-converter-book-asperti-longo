@@ -1116,7 +1116,7 @@ def analyze_page_layout(
                         q.glyph.mark(Disposition.EMITTED, "qed_marker")
                     clean_items = [it for it in el.items if map_glyph(it.glyph).kind != MappedKind.QED]
                     el = VisualLine(el.page, el.baseline_y, el.bbox, clean_items, el.dominant_font, el.dominant_size)
-                node = parse_display_math_line(el, profile)
+                node = parse_display_math_line(el, profile, allow_tag=True)
                 s_eq = serialize_math_node(node).strip()
                 if s_eq:
                     eq_tex_lines.append(s_eq)
@@ -1321,7 +1321,7 @@ def analyze_page_layout(
                         q.glyph.mark(Disposition.EMITTED, "qed_marker")
                     clean_items = [it for it in el.items if map_glyph(it.glyph).kind != MappedKind.QED]
                     el = VisualLine(el.page, el.baseline_y, el.bbox, clean_items, el.dominant_font, el.dominant_size)
-                node = parse_display_math_line(el, profile)
+                node = parse_display_math_line(el, profile, allow_tag=True)
                 s_eq = serialize_math_node(node).strip()
                 if s_eq:
                     eq_tex_lines.append(s_eq)

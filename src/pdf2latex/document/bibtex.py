@@ -242,25 +242,35 @@ def serialize_bibtex(records: list[BibRecord]) -> str:
 
 
 def build_citation_index(records: list[BibRecord]) -> dict[tuple[str, str], str]:
-    """Build deterministic `(lowercase_author_key, year) -> bib_key` lookup for unambiguous in-text citations."""
-    counts: dict[tuple[str, str], list[str]] = {}
+    """Build deterministic `(lowercase_author_key, year) -> bib_key` lookup for unambiguous in-text citations.
+
+    Exact `(author, rec.year)` matches take precedence over 4-digit fallback matches
+    (`rec.year[:4]`), so a suffixed entry like `Arbib1975a` does not suppress an exact
+    `Arbib1975` (`1975`) entry.
+    """
+    exact: dict[tuple[str, str], list[str]] = {}
+    fallback: dict[tuple[str, str], list[str]] = {}
     for rec in records:
         if not rec.year or not rec.surnames:
             continue
-        yr = rec.year[:4]
-        years = [yr] if rec.year == yr else [yr, rec.year]
-        # Single-author match: ("maclane", "1971")
         if len(rec.surnames) == 1:
-            s0 = rec.surnames[0].lower()
-            for y in years:
-                counts.setdefault((s0, y), []).append(rec.key)
-        # Two-author match: ("barr+wells", "1985")
+            au_key = rec.surnames[0].lower()
         elif len(rec.surnames) == 2:
-            k2 = f"{rec.surnames[0].lower()}+{rec.surnames[1].lower()}"
-            for y in years:
-                counts.setdefault((k2, y), []).append(rec.key)
-    # Keep only unambiguous (unique) mappings!
-    return {k: v[0] for k, v in counts.items() if len(v) == 1}
+            au_key = f"{rec.surnames[0].lower()}+{rec.surnames[1].lower()}"
+        else:
+            continue
+        exact.setdefault((au_key, rec.year), []).append(rec.key)
+        yr4 = rec.year[:4]
+        if rec.year != yr4:
+            fallback.setdefault((au_key, yr4), []).append(rec.key)
+
+    # Exact unique matches always win; 4-digit fallbacks apply only when no exact match exists
+    # for that 4-digit year and the fallback is itself unique.
+    index: dict[tuple[str, str], str] = {k: v[0] for k, v in exact.items() if len(v) == 1}
+    for k, v in fallback.items():
+        if k not in exact and len(v) == 1:
+            index[k] = v[0]
+    return index
 
 
 _CITE_TWO_RE = re.compile(

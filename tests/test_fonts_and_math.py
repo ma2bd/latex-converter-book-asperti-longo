@@ -101,7 +101,7 @@ def test_idiomatic_transformations() -> None:
 
     lines = [
         r"\begin{definition}",
-        r"A \textbf{pullback} in $\mathbf{C}$ has $\mathrm{id}_{a}$, $\{\langle x,y\rangle /x\in A,y\in B\}$, $\{X/R\}$, $\{[N/x]M\}$, $g(-n)=\setminus g(n)$, $f:a\to b$ and $\delta\circ!\mathrm{fst}$, i.e. a morphism.",
+        r"A \textbf{pullback} in $\mathbf{C}$ has $\mathrm{id}_{a}$, $\{\langle x,y\rangle /x\in A,y\in B\}$, $\{X/R\}$, $\{[N/x]M\}$, $g(-n)=\setminus g(n)$, $f:a\to b$ and $\delta\circ!\mathrm{fst}$, i. e. a morphism, e. g. an arrow.",
         r"\end{definition}",
         r"\begin{tikzcd}",
         r"  a \arrow[r, \"{f\circ g}\"] & b",
@@ -123,6 +123,9 @@ def test_idiomatic_transformations() -> None:
     assert r"\delta\circ\mathord{!}\fst" in out
     assert r"f\,\circ\, g" in out
     assert r"\ie{}" in out
+    assert r"\eg{}" in out
+    assert "i. e." not in out
+    assert "e. g." not in out
     assert r"\begin{align*}" in out
     assert r"f \circ g &= h \\" in out
 
@@ -147,17 +150,47 @@ def test_bibtex_parsing_and_citation_linking() -> None:
         'Barr M., Wells C.F. [1985] "Toposes and Theories", Grundlehren, Springer.',
         290,
     )
-    bib_text = serialize_bibtex([rec1, rec2])
+    rec3 = parse_bib_entry(
+        "Arbib1975",
+        r"Arbib M., Manes E. [1975] \textbf{Arrows Structures and functors}. Academic Press.",
+        "Arbib M., Manes E. [1975] Arrows Structures and functors. Academic Press.",
+        290,
+    )
+    rec4 = parse_bib_entry(
+        "Arbib1975a",
+        r'Arbib M., Manes E. [1975a] "Adjoint Machines", \textbf{JPAA}.',
+        'Arbib M., Manes E. [1975a] "Adjoint Machines", JPAA.',
+        290,
+    )
+    rec5 = parse_bib_entry(
+        "Lafont1988",
+        r'Lafont Y. [1988] "Linear abstract machine", \textbf{TCS}.',
+        'Lafont Y. [1988] "Linear abstract machine", TCS.',
+        294,
+    )
+    rec6 = parse_bib_entry(
+        "Lafont1988_2",
+        r'Lafont Y. [1988] "Logiques", Ph.D. Thesis.',
+        'Lafont Y. [1988] "Logiques", Ph.D. Thesis.',
+        294,
+    )
+    bib_text = serialize_bibtex([rec1, rec2, rec3, rec4])
     assert "@book{MacLane1971," in bib_text
     assert "author = {Mac Lane, S.}," in bib_text
     assert "author = {Barr, M. and Wells, C.F.}," in bib_text
 
-    idx = build_citation_index([rec1, rec2])
+    idx = build_citation_index([rec1, rec2, rec3, rec4, rec5, rec6])
     linked = link_in_text_citations(
-        ["See Mac Lane (1971) and Barr and Wells (1985) for details."],
+        [
+            "See Mac Lane (1971), Barr and Wells (1985), Arbib and Manes (1975), "
+            "Arbib and Manes (1975a), and Lafont (1988) for details."
+        ],
         idx,
     )
-    assert linked == [r"See \citet{MacLane1971} and \citet{Barr1985} for details."]
+    assert linked == [
+        r"See \citet{MacLane1971}, \citet{Barr1985}, \citet{Arbib1975}, "
+        r"\citet{Arbib1975a}, and Lafont (1988) for details."
+    ]
 
 
 def test_baseline_not_inverted_by_heavy_subscripts() -> None:
@@ -479,3 +512,55 @@ def test_errata_application_and_red_cover_note() -> None:
     assert r"\color{ErrataRed}" in tp_without
     assert "IMPORTANT: This experimental" in tp_without
     assert "highlighted in red" not in tp_without
+
+
+def test_display_math_leading_equation_tags() -> None:
+    from pdf2latex.emit.idiomatic import idiomatic_transform_lines
+    from pdf2latex.geometry import build_visual_lines
+    from pdf2latex.mathematics import parse_display_math_line, serialize_math_node
+    from pdf2latex.profile import load_profile
+
+    profile = load_profile()
+
+    def make_line(runs: list[tuple[str, str, float]]) -> object:
+        gs = []
+        idx = 1
+        for text, font, x0 in runs:
+            cx = x0
+            for ch in text:
+                w = 5.5 if ch != " " else 3.0
+                gs.append(
+                    Glyph(f"p1_t{idx}", 1, ch, ord(ch), font, 12.0, 0, BBox(cx, 90.0, cx + w, 102.0), cx, 100.0, 0, idx)
+                )
+                cx += w
+                idx += 1
+        return build_visual_lines(gs, page=1, profile=profile)[0]
+
+    # 1. `β).   eval = f` -> `\mathrm{eval}=f \tag{$\beta$}` (all glyphs accounted for)
+    ln_beta = make_line([("\u03b2)", "Symbol", 117.0), (".   ", "Times-Italic", 128.0), ("eval=f", "Times-Italic", 142.0)])
+    tex_beta = serialize_math_node(parse_display_math_line(ln_beta, profile, allow_tag=True))
+    assert tex_beta == r"\mathrm{eval}=f \tag{$\beta$}"
+    assert all(it.glyph.disposition.value != "pending" for it in ln_beta.items)
+
+    # 2. `(→β)   (λx:A.M)N = M` -> `\tag{$\to\beta$}` and idiomatic transform keeps `x:A` untouched
+    ln_arr = make_line(
+        [("(\u2192\u03b2)", "Symbol", 115.0), ("   ", "Times-Roman", 137.0), ("(", "Times-Roman", 150.0), ("\u03bb", "Symbol", 156.0), ("x:A.M)N=M", "Times-Roman", 162.0)]
+    )
+    tex_arr = serialize_math_node(parse_display_math_line(ln_arr, profile, allow_tag=True))
+    assert tex_arr.endswith(r" \tag{$\to\beta$}")
+    assert all(it.glyph.disposition.value != "pending" for it in ln_arr.items)
+    idio = "\n".join(idiomatic_transform_lines([r"\[", tex_arr, r"\]"]))
+    assert r"x:A.M" in idio
+    assert r"\tag{$\to\beta$}" in idio
+
+    # 3. `(axiom)   x=x` -> plain text `\tag{axiom}`
+    ln_ax = make_line([("(axiom)", "Times-Roman", 100.0), ("     ", "Times-Roman", 140.0), ("x=x", "Times-Italic", 170.0)])
+    tex_ax = serialize_math_node(parse_display_math_line(ln_ax, profile, allow_tag=True))
+    assert tex_ax == r"x=x \tag{axiom}"
+    assert all(it.glyph.disposition.value != "pending" for it in ln_ax.items)
+
+    # 4. Tuple LHS `(h,k)   = (a,b)` must NOT be treated as a tag
+    ln_tup = make_line([("(h,k)", "Times-Italic", 100.0), ("   ", "Times-Roman", 128.0), ("=(a,b)", "Times-Italic", 140.0)])
+    tex_tup = serialize_math_node(parse_display_math_line(ln_tup, profile, allow_tag=True))
+    assert r"\tag{" not in tex_tup
+    assert tex_tup == "(h,k)=(a,b)"
