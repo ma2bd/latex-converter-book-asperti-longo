@@ -243,16 +243,21 @@ def _promote_defined_terms(line: str) -> str:
         # Normalize bold semantic interpretation brackets `\textbf{[ ]}` -> `$[\,]$` (never slanted `\emph{[ ]}`)
         if inner in ("[ ]", "[]"):
             return r"$[\,]$"
+        # Preserve leading hyphen outside `\defined{...}` (e.g. `$\omega$\textbf{-complete}` -> `$\omega$-\defined{complete}`)
+        lead_hyph = ""
+        if inner.startswith("-"):
+            lead_hyph = "-"
+            inner = inner[1:].strip()
         # Skip non-alphabetic notation, single-letter names, math-only bold, or very long sentences
         if not inner or len(inner) < 3 or len(inner) > 45 or "$" in inner or "\\" in inner or not any(c.isalpha() for c in inner):
             return m.group(0)
         # Skip known category names like `\textbf{Set}`, `\textbf{Cat}`, `\textbf{EN}`
         if inner in _CAT_MACRO_NAMES:
-            return f"$\\cat{{{inner}}}$"
+            return f"{lead_hyph}$\\cat{{{inner}}}$"
         idx_key = _sanitize_index_key(inner)
         if not idx_key or len(idx_key) < 3:
-            return f"\\emph{{{inner}}}"
-        return f"\\defined{{{inner}}}\\index{{{idx_key}}}"
+            return f"{lead_hyph}\\emph{{{inner}}}"
+        return f"{lead_hyph}\\defined{{{inner}}}\\index{{{idx_key}}}"
 
     return re.sub(r"\\textbf\{([^}]+)\}", repl, line)
 
@@ -432,10 +437,11 @@ def idiomatic_transform_lines(lines: list[str]) -> list[str]:
             i += 1
             continue
 
-        # Title Case headings
+        # Title Case headings (and remove stray space before hyphen after math symbol like `$\omega$ -Limits`)
         m_hdr = re.match(r"^(\\(?:chapter|section|subsection)\*?\{)(.*)(\})$", ln)
         if m_hdr:
-            out.append(m_hdr.group(1) + to_title_case(m_hdr.group(2)) + m_hdr.group(3))
+            hdr_title = re.sub(r"(\$[^$]+\$)\s+-([A-Za-z])", r"\1-\2", to_title_case(m_hdr.group(2)))
+            out.append(m_hdr.group(1) + hdr_title + m_hdr.group(3))
             i += 1
             continue
 

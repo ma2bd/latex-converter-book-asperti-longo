@@ -857,6 +857,46 @@ def _tokenize_mixed_line(line: VisualLine, profile: BookProfile) -> list[_Atom]:
             )
         i = j
 
+    # Merge accidental mid-word bold/italic style splits inside touching 2-letter lowercase English words
+    # (e.g. Word 5.1 accidentally bolding the `i` of `is` with 0pt gap to `s`: `C` ` ` `i`(bold)`s`(italic) ` ` `ω`)
+    merged_atoms: list[_Atom] = []
+    idx_m = 0
+    while idx_m < len(atoms):
+        a = atoms[idx_m]
+        if (
+            idx_m + 1 < len(atoms)
+            and a.kind == "word"
+            and atoms[idx_m + 1].kind == "word"
+            and not a.force_math
+            and not atoms[idx_m + 1].force_math
+            and not a.has_script
+            and not atoms[idx_m + 1].has_script
+            and len(a.text) == 1
+            and len(atoms[idx_m + 1].text) == 1
+            and a.text.islower()
+            and atoms[idx_m + 1].text.islower()
+            and atoms[idx_m + 1].x0 - a.x1 <= 1.2
+            and (a.text + atoms[idx_m + 1].text) in _COMMON_SHORT_ENGLISH
+        ):
+            b = atoms[idx_m + 1]
+            merged_atoms.append(
+                _Atom(
+                    kind="word",
+                    x0=a.x0,
+                    x1=b.x1,
+                    text=a.text + b.text,
+                    bold=a.bold and b.bold,
+                    italic=a.italic or b.italic,
+                    underlined=a.underlined and b.underlined,
+                    glyphs=a.glyphs + b.glyphs,
+                )
+            )
+            idx_m += 2
+            continue
+        merged_atoms.append(a)
+        idx_m += 1
+    atoms = merged_atoms
+
     # Insert virtual geometric spaces whenever Word 5.1 used a spaceless TD tab jump (gap >= 2.8pt)
     # between two adjacent non-space tokens so words never glue across tab stops.
     spaced: list[_Atom] = []
