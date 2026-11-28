@@ -606,7 +606,18 @@ def test_display_math_leading_equation_tags() -> None:
     assert tex_ax == r"x=x \tag{axiom}"
     assert all(it.glyph.disposition.value != "pending" for it in ln_ax.items)
 
-    # 4. Tuple LHS `(h,k)   = (a,b)` must NOT be treated as a tag
+    # 4. Dot-delimited tags (`β.  eval = f`, `c0.  x = y`) -> `\tag{$\beta$}`, `\tag{c0}`
+    ln_bdot = make_line([("\u03b2", "Symbol", 205.0), (".  ", "Times-Roman", 211.0), ("eval=f", "Times-Italic", 224.0)])
+    tex_bdot = serialize_math_node(parse_display_math_line(ln_bdot, profile, allow_tag=True))
+    assert tex_bdot == r"\mathrm{eval}=f \tag{$\beta$}"
+    assert all(it.glyph.disposition.value != "pending" for it in ln_bdot.items)
+
+    ln_c0 = make_line([("c0.", "Times-Roman", 117.0), ("  ", "Times-Roman", 134.0), ("x=y", "Times-Italic", 142.0)])
+    tex_c0 = serialize_math_node(parse_display_math_line(ln_c0, profile, allow_tag=True))
+    assert tex_c0 == r"x=y \tag{c0}"
+    assert all(it.glyph.disposition.value != "pending" for it in ln_c0.items)
+
+    # 5. Tuple LHS `(h,k)   = (a,b)` must NOT be treated as a tag
     ln_tup = make_line([("(h,k)", "Times-Italic", 100.0), ("   ", "Times-Roman", 128.0), ("=(a,b)", "Times-Italic", 140.0)])
     tex_tup = serialize_math_node(parse_display_math_line(ln_tup, profile, allow_tag=True))
     assert r"\tag{" not in tex_tup

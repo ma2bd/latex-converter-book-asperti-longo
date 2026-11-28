@@ -706,7 +706,7 @@ def _split_display_leading_tag(
                 delim_idxs.append(non_sp[end_k][0])
             inner_start_idx = first_idx + 1
             inner_end_idx = close_idx
-    elif re.match(r"^[α-ωΑ-Ω]$", first_ch):
+    elif re.match(r"^[α-ωΑ-Ω]$", first_ch) and first_ch != "\u03bb":
         # Shape B: Greek letter + `).` or `) .` (e.g. `β).   eval = f`, `η) .  Λ = h`)
         if (
             non_sp[1][1].glyph.char == ")"
@@ -726,6 +726,48 @@ def _split_display_leading_tag(
                 delim_idxs.append(non_sp[2][0])
             inner_start_idx = first_idx
             inner_end_idx = non_sp[1][0]
+        # Shape C1: Greek letter (+ optional subscript digit) + `.` (e.g. `β.   eval = f`, `β_2.   ...`, `ε_1.   ...`)
+        elif (
+            non_sp[1][1].glyph.char == "."
+            and non_sp[1][1].glyph.bbox.x0 - first_it.glyph.bbox.x1 < 3.5
+        ):
+            end_k = 1
+            delim_idxs = [non_sp[1][0]]
+            inner_start_idx = first_idx
+            inner_end_idx = non_sp[1][0]
+        elif (
+            len(non_sp) >= 5
+            and re.match(r"^[0-9']$", non_sp[1][1].glyph.char)
+            and non_sp[2][1].glyph.char == "."
+            and non_sp[1][1].glyph.bbox.x0 - first_it.glyph.bbox.x1 < 3.5
+            and non_sp[2][1].glyph.bbox.x0 - non_sp[1][1].glyph.bbox.x1 < 3.5
+        ):
+            end_k = 2
+            delim_idxs = [non_sp[2][0]]
+            inner_start_idx = first_idx
+            inner_end_idx = non_sp[2][0]
+    elif re.match(r"^[a-z]$", first_ch):
+        # Shape C2: single lowercase Latin label (+ optional digit/prime) + `.`
+        # (e.g. `c0.  ...`, `c1.  ...`, `k.  ...`, `s.  ...`, `g1.  ...`, `h'.  ...`)
+        if (
+            non_sp[1][1].glyph.char == "."
+            and non_sp[1][1].glyph.bbox.x0 - first_it.glyph.bbox.x1 < 3.5
+        ):
+            end_k = 1
+            delim_idxs = [non_sp[1][0]]
+            inner_start_idx = first_idx
+            inner_end_idx = non_sp[1][0]
+        elif (
+            len(non_sp) >= 5
+            and re.match(r"^[0-9']$", non_sp[1][1].glyph.char)
+            and non_sp[2][1].glyph.char == "."
+            and non_sp[1][1].glyph.bbox.x0 - first_it.glyph.bbox.x1 < 3.5
+            and non_sp[2][1].glyph.bbox.x0 - non_sp[1][1].glyph.bbox.x1 < 3.5
+        ):
+            end_k = 2
+            delim_idxs = [non_sp[2][0]]
+            inner_start_idx = first_idx
+            inner_end_idx = non_sp[2][0]
 
     if end_k is None or inner_start_idx is None or inner_end_idx is None or end_k + 2 >= len(non_sp):
         return None, items
@@ -733,7 +775,8 @@ def _split_display_leading_tag(
     end_idx, end_it = non_sp[end_k]
     nxt_idx, nxt_it = non_sp[end_k + 1]
     gap = nxt_it.glyph.bbox.x0 - end_it.glyph.bbox.x1
-    if gap < 5.0:
+    min_gap = 4.0 if end_it.glyph.char == "." and first_ch != "(" else 5.0
+    if gap < min_gap:
         return None, items
 
     inner_items = items[inner_start_idx:inner_end_idx]

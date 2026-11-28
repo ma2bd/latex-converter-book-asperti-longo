@@ -1481,12 +1481,18 @@ def parse_raster_diagram(doc: pymupdf.Document, image: RasterImage) -> RasterDia
                 # Never fuse a solid arrow with a dashed arrow (e.g. p252_i01 vertical `g_{i+1}^-` + dashed `h`)
                 if a.dashed != b.dashed:
                     continue
+                # Never fuse two complete headed arrows (e.g. consecutive globular arrows B->C and C->D in p057_i03)
+                if a.has_true_head and b.has_true_head:
+                    continue
                 for mode, p_a, p_b in (
                     ("ht", a.head, b.tail),
                     ("th", a.tail, b.head),
                     ("tt", a.tail, b.tail),
                     ("hh", a.head, b.head),
                 ):
+                    # A genuine arrowhead is an arrow terminus, never an internal broken-arc joint
+                    if (mode[0] == "h" and a.has_true_head) or (mode[1] == "h" and b.has_true_head):
+                        continue
                     d = _dist(p_a, p_b)
                     if d <= 28.0 and _min_tok_dist(p_a) >= 10.0 and _min_tok_dist(p_b) >= 10.0:
                         # Avoid merging perpendicular/reversing segments (e.g. two sides of a square meeting
