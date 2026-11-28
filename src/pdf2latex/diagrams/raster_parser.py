@@ -512,10 +512,16 @@ def _format_token_latex(glyphs: list[_RGlyph]) -> str:
                 out.append(f"{op}{{{body}}}")
 
     res = "".join(out).strip()
-    # Replace standalone ASCII `x` between math operands with `\times` BEFORE inserting `\mathrm`/`\text`
+    # Replace ASCII `x` (and pullback `x_{b}` / `x_{0}`) between math operands with `\times`
+    # BEFORE inserting `\mathrm`/`\text` (runs multiple passes for chained products like `A^{A}xXxX` or `Xx_{0}c_{1}x_{0}c_{1}`)
     import re
 
-    res = re.sub(r"(?<![\\A-Za-z])([A-Za-z0-9\)\}])x(?=[A-Za-z0-9\(\{\\])", r"\1\\times ", res)
+    _x_prod_re = re.compile(
+        r"((?:\\(?:id|Delta|Pi|Sigma|eta|tau|sigma|rho|varphi|gamma|alpha|beta|fst|snd)|(?<![\\A-Za-z])[A-Za-z]|[0-9]|\}|\)))\s*x(?=(?:_\{[^}]+\})?[A-Za-z0-9\(\{\\])"
+    )
+    for _ in range(3):
+        res = _x_prod_re.sub(r"\1\\times ", res)
+    res = res.replace(r"\times _{", r"\times_{")
     # Fix double-scripts like `a'^{b}` or `a_{b}_{c}`
     res = re.sub(r"([A-Za-z0-9\}\)])'([_^]\{)", r"{\1'}\2", res)
     res = re.sub(r"(_\{[^{}]*\})(_\{)", r"{\1}\2", res)

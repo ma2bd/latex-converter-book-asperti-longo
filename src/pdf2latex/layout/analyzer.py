@@ -42,7 +42,9 @@ _UNNUMBERED_ENV_RE = re.compile(
     r"^(Definition|Proposition|Lemma|Theorem|Corollary|Remark|Remarks|Example|Examples|Exercise|Exercises|Conventions|Notation|References|Note)\b[.:]?\s*(.*)$"
 )
 _PROOF_RE = re.compile(r"^Proof[.:]*\s*(.*)$")
-_LIST_ITEM_RE = re.compile(r"^([-–•]|\d+[.)]|i{1,3}v?[a-d]?[.)]|[a-d][.)]|\(\d+\))\s+(.+)$")
+_LIST_ITEM_RE = re.compile(
+    r"^([-–•]|\d{1,2}[.)]|i{1,3}v?[a-d]?[.)]|[a-d][.)]|\(\d{1,2}\)|\((?:i{1,3}v?[a-d]?|[a-d])\))\s+(.+)$"
+)
 _UNDERSCORE_RUN_RE = re.compile(r"_{4,}")
 
 
@@ -150,6 +152,58 @@ def _strip_side_comment_preview(line: VisualLine) -> str:
             ):
                 return "".join(it.glyph.char for it in line.items[: idx_a + 1]).strip()
     return line.stripped_text
+
+
+def _split_leadin_before_continuation_eq(
+    line: VisualLine,
+    next_line: VisualLine | None,
+) -> tuple[VisualLine, VisualLine, list[LineGlyph]] | None:
+    """Pure check: if `line` is `<short prose lead-in> <wide gap> <LHS = RHS>` immediately followed
+    by a `= RHS2` display continuation line, return (prose_leadin, first_eq_line, gap_items)."""
+    if next_line is None or not _is_display_math_line(next_line):
+        return None
+    ntxt = next_line.stripped_text
+    if not ntxt or ntxt[0] not in ("=", "\u2245", "\u2261", "\u2264", "\u2265", "\u21d2"):
+        return None
+    if next_line.baseline_y - line.baseline_y > 28.0:
+        return None
+    non_sp = [(idx, it) for idx, it in enumerate(line.items) if it.glyph.char.strip()]
+    if len(non_sp) < 6:
+        return None
+    for k in range(len(non_sp) - 1):
+        idx_a, a = non_sp[k]
+        idx_b, b = non_sp[k + 1]
+        gap = b.glyph.bbox.x0 - a.glyph.bbox.x1
+        if gap >= 8.5 or (a.glyph.char == ":" and gap >= 4.5):
+            lead_items = line.items[: idx_a + 1]
+            eq_items = line.items[idx_b:]
+            lead_txt = "".join(it.glyph.char for it in lead_items).strip()
+            eq_txt = "".join(it.glyph.char for it in eq_items).strip()
+            if (
+                2 <= len(lead_txt) <= 45
+                and not any(c in lead_txt for c in "=\u2245\u2261")
+                and any(c in eq_txt for c in "=\u2245\u2261")
+                and any(ch.isalpha() for ch in lead_txt)
+            ):
+                gap_items = [it for it in line.items[idx_a + 1 : idx_b] if not it.glyph.char.strip()]
+                lead_bb = BBox(
+                    min(it.glyph.bbox.x0 for it in lead_items),
+                    min(it.glyph.bbox.y0 for it in lead_items),
+                    max(it.glyph.bbox.x1 for it in lead_items),
+                    max(it.glyph.bbox.y1 for it in lead_items),
+                )
+                eq_bb = BBox(
+                    min(it.glyph.bbox.x0 for it in eq_items),
+                    min(it.glyph.bbox.y0 for it in eq_items),
+                    max(it.glyph.bbox.x1 for it in eq_items),
+                    max(it.glyph.bbox.y1 for it in eq_items),
+                )
+                return (
+                    VisualLine(line.page, line.baseline_y, lead_bb, lead_items, line.dominant_font, line.dominant_size),
+                    VisualLine(line.page, line.baseline_y, eq_bb, eq_items, line.dominant_font, line.dominant_size),
+                    gap_items,
+                )
+    return None
 
 
 def _is_display_math_line(line: VisualLine) -> bool:
@@ -979,6 +1033,11 @@ def analyze_page_layout(
             if m_thm:
                 num, env_name, rest_txt = m_thm.group(1), m_thm.group(2), m_thm.group(3)
                 thm_title = ""
+                # Extract optional bold parenthetical title like `3.5.3 Proposition (Yoneda embedding)`
+                m_opt = re.match(r"^\(([^()]{2,50})\)\.?\s*(.*)$", rest_txt)
+                if m_opt and ln.is_mostly_bold:
+                    thm_title = m_opt.group(1).strip()
+                    rest_txt = m_opt.group(2)
             else:
                 assert m_named is not None
                 num = m_named.group(1)
@@ -990,7 +1049,7 @@ def analyze_page_layout(
             # Strip the leading header prefix glyphs cleanly by character count
             prefix_len = len(txt) - len(rest_txt)
             body_lines, next_i, has_qed, bb = _collect_paragraph_lines(
-                lines, i, consumed_line_idxs, profile, allow_italic_continuation=True
+                lines, i, consumed_line_idxs, profile, allow_italic_continuation=True, stop_on_list=True
             )
             body_tex = _serialize_lines_with_prefix_stripped(body_lines, prefix_len, profile, default_italic=True)
             meta_d: dict[str, Any] = {"number": num, "env": env_name.lower()}
@@ -1017,7 +1076,9 @@ def analyze_page_layout(
         m_prf = _PROOF_RE.match(txt)
         if m_prf and ln.items and ln.items[0].glyph.is_bold:
             prefix_len = len(txt) - len(m_prf.group(1))
-            body_lines, next_i, has_qed, bb = _collect_paragraph_lines(lines, i, consumed_line_idxs, profile)
+            body_lines, next_i, has_qed, bb = _collect_paragraph_lines(
+                lines, i, consumed_line_idxs, profile, stop_on_list=True
+            )
             body_tex = _serialize_lines_with_prefix_stripped(body_lines, prefix_len, profile, default_italic=False)
             blocks.append(
                 LayoutBlock(
@@ -1039,7 +1100,9 @@ def analyze_page_layout(
         if m_un and ln.items and ln.items[0].glyph.is_bold:
             env_name = m_un.group(1)
             prefix_len = len(txt) - len(m_un.group(2))
-            body_lines, next_i, has_qed, bb = _collect_paragraph_lines(lines, i, consumed_line_idxs, profile)
+            body_lines, next_i, has_qed, bb = _collect_paragraph_lines(
+                lines, i, consumed_line_idxs, profile, stop_on_list=True
+            )
             body_tex = _serialize_lines_with_prefix_stripped(body_lines, prefix_len, profile, default_italic=False)
             blocks.append(
                 LayoutBlock(
@@ -1080,6 +1143,76 @@ def analyze_page_layout(
                 )
             )
             i = next_i
+            continue
+
+        # Prose lead-in + inline LHS=RHS immediately followed by `= RHS2` display continuation
+        # (e.g., `Indeed, we have    <f,g>_c' o k = ...` followed by `= <f o k, g o k>_c`)
+        nxt_for_split = lines[i + 1] if (i + 1 < len(lines) and (i + 1) not in consumed_line_idxs) else None
+        split_pair = _split_leadin_before_continuation_eq(ln, nxt_for_split) if not _is_display_math_line(ln) else None
+        if split_pair is not None:
+            lead_ln, eq_first_ln, gap_items = split_pair
+            for gi in gap_items:
+                gi.glyph.mark(Disposition.EXCLUDED, "math_side_comment_gap")
+            lead_ital = lead_ln.is_mostly_italic
+            lead_tex = _join_lines_to_latex([lead_ln], profile, default_italic=lead_ital)
+            blocks.append(
+                LayoutBlock(
+                    kind="paragraph",
+                    page=page_ir.page,
+                    y0=lead_ln.bbox.y0,
+                    y1=lead_ln.bbox.y1,
+                    bbox=lead_ln.bbox,
+                    latex=lead_tex,
+                    raw_text=lead_ln.stripped_text,
+                    is_italic_body=lead_ital,
+                    meta={"x0": lead_ln.x0},
+                )
+            )
+            # Collect eq_first_ln + following display math continuation lines into one gather* block
+            eq_lines = [eq_first_ln]
+            j = i + 1
+            while (
+                j < len(lines)
+                and j not in consumed_line_idxs
+                and lines[j].baseline_y - eq_lines[-1].baseline_y <= 28.0
+                and _is_display_math_line(lines[j])
+            ):
+                eq_lines.append(lines[j])
+                j += 1
+            bb = eq_lines[0].bbox
+            eq_tex_lines: list[str] = []
+            has_qed = False
+            for el in eq_lines:
+                bb = bb.union(el.bbox)
+                qed_items = [it for it in el.items if map_glyph(it.glyph).kind == MappedKind.QED]
+                if qed_items:
+                    has_qed = True
+                    for q in qed_items:
+                        q.glyph.mark(Disposition.EMITTED, "qed_marker")
+                    clean_items = [it for it in el.items if map_glyph(it.glyph).kind != MappedKind.QED]
+                    el = VisualLine(el.page, el.baseline_y, el.bbox, clean_items, el.dominant_font, el.dominant_size)
+                node = parse_display_math_line(el, profile)
+                s_eq = serialize_math_node(node).strip()
+                if s_eq:
+                    eq_tex_lines.append(s_eq)
+            if eq_tex_lines:
+                tex = (
+                    "\\[\n" + eq_tex_lines[0] + "\n\\]"
+                    if len(eq_tex_lines) == 1
+                    else "\\begin{gather*}\n" + " \\\\\n".join(eq_tex_lines) + "\n\\end{gather*}"
+                )
+                blocks.append(
+                    LayoutBlock(
+                        kind="display_math",
+                        page=page_ir.page,
+                        y0=bb.y0 + 0.1,
+                        y1=bb.y1,
+                        bbox=bb,
+                        latex=tex,
+                        has_qed=has_qed,
+                    )
+                )
+            i = j
             continue
 
         # Ordinary paragraph
@@ -1287,6 +1420,9 @@ def _collect_paragraph_lines(
             break
         if _is_display_math_line(nxt):
             break
+        nxt2 = lines[j + 1] if (j + 1 < len(lines) and (j + 1) not in consumed) else None
+        if _split_leadin_before_continuation_eq(nxt, nxt2) is not None:
+            break
         if nxt.baseline_y - group[-1].baseline_y > profile.paragraph_gap_threshold:
             break
         # Paragraph first-line indent check (Word indents new paragraphs at x0 >= 71pt vs left margin ~57pt)
@@ -1299,11 +1435,12 @@ def _collect_paragraph_lines(
         if is_list_item:
             cur_t = group[-1].stripped_text
             fw = _first_word_width(nxt)
-            hard_return = bool(cur_t) and cur_t[-1] in ".;:?!" and (group[-1].x1 + 12.0 + fw < 490.0)
+            short_line = group[-1].x1 + 12.0 + fw < 490.0
+            hard_return = bool(cur_t) and cur_t[-1] in ".;:?!" and short_line
             outdented = group[0].x0 >= 66.0 and nxt.x0 <= group[0].x0 - 4.0
             if hard_return and (outdented or ntxt.startswith(_POST_LIST_STARTERS)):
                 break
-            if outdented and cur_t and cur_t[-1] in ".;:?!":
+            if outdented and (short_line or (cur_t and cur_t[-1] in ".;:?!")):
                 break
         # Stop if switching sharply from italic theorem statement to upright prose after a sentence end
         if group[-1].is_mostly_italic and not nxt.is_mostly_italic and group[-1].stripped_text.endswith("."):

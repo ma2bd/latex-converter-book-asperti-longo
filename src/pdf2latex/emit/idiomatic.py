@@ -185,7 +185,11 @@ def _idiomatic_math_expr(expr: str) -> str:
             return f"\\cat{{{name}}}"
         return m.group(0)
 
-    s = re.sub(r"\\mathbf\{([A-Za-z]+)\}", repl_cat, expr)
+    # 1. `\mathbf{CxC}` -> `\cat{C}\times\cat{C}`, and `\mathbf{C}` / `\mathbf{Set}` -> `\cat{C}` / `\cat{Set}`
+    s = re.sub(r"\\mathbf\{([CD])x([CD])\}", lambda m: f"\\cat{{{m.group(1)}}}\\times\\cat{{{m.group(2)}}}", expr)
+    s = re.sub(r"\\mathbf\{([A-Za-z]+)\}", repl_cat, s)
+    s = re.sub(r"\\cat\{([A-Z])\}x\\cat\{([A-Z])\}", lambda m: f"\\cat{{{m.group(1)}}}\\times\\cat{{{m.group(2)}}}", s)
+    s = re.sub(r"(?<![A-Za-z\\])([0XYU])x([ZYXU])(?![A-Za-z])", r"\1\\times \2", s)
 
     # 2. `\mathrm{id}` -> `\id`, `\mathrm{dom}` -> `\dom`, etc.
     def repl_op(m: re.Match[str]) -> str:
@@ -479,7 +483,11 @@ def idiomatic_transform_lines(lines: list[str]) -> list[str]:
             if seg.startswith("$") and seg.endswith("$") and len(seg) >= 2:
                 new_segs.append("$" + _idiomatic_math_expr(seg[1:-1]) + "$")
             else:
-                p = _promote_defined_terms(seg) if in_definition else seg
+                # Normalize ASCII product typos like `\textbf{CxC}`, `UxU`, `XxX` in prose before defined-term indexing
+                p = re.sub(r"\\textbf\{([CD])x([CD])\}", lambda m: f"$\\cat{{{m.group(1)}}}\\times\\cat{{{m.group(2)}}}$", seg)
+                p = re.sub(r"\b([CD])x([CD])\b", lambda m: f"$\\cat{{{m.group(1)}}}\\times\\cat{{{m.group(2)}}}$", p)
+                p = re.sub(r"\b([UX])x\1\b", lambda m: f"${m.group(1)}\\times {m.group(1)}$", p)
+                p = _promote_defined_terms(p) if in_definition else p
                 p = re.sub(r"\\textbf\{\[\s*\]\}", lambda _: r"$[\,]$", p)
                 p = re.sub(r"\bi\.e\.", r"\\ie{}", p)
                 p = re.sub(r"\be\.g\.", r"\\eg{}", p)

@@ -323,6 +323,12 @@ def _render_blocks_to_latex(
             if open_list != desired_list:
                 close_list()
                 open_list = desired_list
+                # If a list starts immediately inside a theorem/proof with no preceding body line,
+                # insert `\leavevmode` so item 1 starts cleanly on a new line below the heading.
+                if open_env is not None and out and (
+                    out[-1].startswith("\\begin{") or out[-1].startswith("\\label{")
+                ):
+                    out.append(r"\leavevmode")
                 if desired_list == "enumerate":
                     out.append(r"\begin{enumerate}[label=\arabic*.]")
                 else:
