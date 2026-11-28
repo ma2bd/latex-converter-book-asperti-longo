@@ -1747,7 +1747,8 @@ def parse_mixed_line(
                             q_state = 0
                             emitted_sp = True
                     # Preserve wide multi-space clause breaks (>= 5.5pt) between two non-operator math expressions
-                    # (e.g., `for all a, b in Ob_D  D[a,b] = C[a,b]` -> `\Ob_{\cat{D}}\,\cat{D}[a,b]`)
+                    # (e.g., `for every <x,y> in A×B  p_A(<x,y>) = x`, `for all x in X  f(x) <= g(x)`)
+                    # with a visible `\enspace` (0.5em) rather than thin `\,` so adjacent formulas never appear glued.
                     if not emitted_sp and j > i and k_nxt < len(atoms) and is_math[k_nxt] and atoms[j - 1].kind != "space":
                         gap_w = atoms[k_nxt].x0 - atoms[j - 1].x1
                         prev_a = atoms[j - 1]
@@ -1755,7 +1756,7 @@ def parse_mixed_line(
                         prev_last = prev_a.glyphs[-1].char if prev_a.glyphs else (prev_a.text[-1] if prev_a.text else "")
                         nxt_first = nxt_a.glyphs[0].char if nxt_a.glyphs else (nxt_a.text[0] if nxt_a.text else "")
                         if gap_w >= 5.5 and prev_last not in _OP_NO_WIDE_GAP and nxt_first not in _OP_NO_WIDE_GAP and nxt_first not in ")]},.;:":
-                            math_nodes.append(SymbolNode(r"\,", kind="space"))
+                            math_nodes.append(SymbolNode(r"\enspace ", kind="space"))
                 else:
                     # Unshifted Symbol degree sign `°` (U+00B0 at main baseline, immediately attached to
                     # preceding operand with no space AND not directly followed by another operand) is unary

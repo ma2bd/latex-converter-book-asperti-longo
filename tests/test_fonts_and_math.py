@@ -622,3 +622,36 @@ def test_display_math_leading_equation_tags() -> None:
     tex_tup = serialize_math_node(parse_display_math_line(ln_tup, profile, allow_tag=True))
     assert r"\tag{" not in tex_tup
     assert tex_tup == "(h,k)=(a,b)"
+
+
+def test_wide_inline_math_clause_gap_uses_enspace() -> None:
+    from pdf2latex.geometry import build_visual_lines
+    from pdf2latex.mathematics import parse_mixed_line, serialize_mixed_segments
+    from pdf2latex.profile import load_profile
+
+    profile = load_profile()
+    # Simulate `in A×B  p(x)=x` with a wide (>=5.5pt) gap between `B` and `p`
+    runs = [
+        ("in ", "Times-Roman", 100.0),
+        ("A", "Times-Italic", 114.0),
+        ("\u00d7", "Symbol", 121.0),
+        ("B", "Times-Italic", 128.0),
+        ("  ", "Times-Roman", 134.0),
+        ("p(x)=x", "Times-Italic", 141.0),
+    ]
+    gs = []
+    idx = 1
+    for text, font, x0 in runs:
+        cx = x0
+        for ch in text:
+            w = 5.5 if ch != " " else 3.0
+            gs.append(
+                Glyph(f"p1_w{idx}", 1, ch, ord(ch), font, 12.0, 0, BBox(cx, 90.0, cx + w, 102.0), cx, 100.0, 0, idx)
+            )
+            cx += w
+            idx += 1
+    ln = build_visual_lines(gs, page=1, profile=profile)[0]
+    segs, _ = parse_mixed_line(ln, profile)
+    tex = serialize_mixed_segments(segs)
+    assert r"A\times B\enspace p(x)=x" in tex
+    assert all(it.glyph.disposition.value != "pending" for it in ln.items)

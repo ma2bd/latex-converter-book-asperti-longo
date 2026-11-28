@@ -57,6 +57,12 @@ ERRATA_RULES: tuple[ErratumRule, ...] = (
     ),
     # --- Chapter 2 ---
     ErratumRule(
+        "2.0", 2, 19,
+        r"for every $\langle x,y\rangle$ in $A\times B\enspace p_{A}(\langle x,y\rangle)=x",
+        r"for every $\langle x,y\rangle$ in $A\times B$\erratum{,} $p_{A}(\langle x,y\rangle)=x",
+        "Missing comma between domain A x B and projection equation p_A(<x,y>) = x",
+    ),
+    ErratumRule(
         "2.1", 2, 21,
         r"\id_{a\times b}=\langle p_{a},p_{b}\rangle \circ\langle q_{a},q_{b}\rangle",
         r"\id_{a\times b}=\erratum{\langle q_{a},q_{b}\rangle \circ\langle p_{a},p_{b}\rangle}",
@@ -758,8 +764,8 @@ ERRATA_RULES: tuple[ErratumRule, ...] = (
     ),
     ErratumRule(
         "12.4", 12, 284,
-        r"G(A))\,n\cdot q$)",
-        r"G(A))\,\erratum{m}\cdot q$)",
+        r"G(A))\enspace n\cdot q$)",
+        r"G(A))\enspace \erratum{m}\cdot q$)",
         "Realizer applied to q is m, not n",
     ),
     ErratumRule(
