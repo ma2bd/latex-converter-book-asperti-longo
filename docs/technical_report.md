@@ -67,7 +67,7 @@ Classification of every vector drawing in the 300-page PDF yields exactly four c
    - **2 long stroked horizontal bars** (pp. 89, 90) serving as inference-rule bars alongside underscore-based inference bars (`_____`) found throughout Chapters 4.4, 8.3–8.4, and 11.1.
 
 ### Raster Images (`130` images across `81` pages)
-There are `130` 1-bit monochrome bitmap images (`72 dpi` non-antialiased Classic Mac QuickDraw/MacDraw PICT captures embedded in Word 5.1) distributed across `81` pages. Because these bitmaps are exact 1-bit pixel patterns from a fixed Classic Mac font and arrow set (no anti-aliasing or scan noise), the pipeline includes a deterministic exact-hash QuickDraw glyph recognizer (`src/pdf2latex/diagrams/mac_bitmap_font.py`) and geometric raster arrow/graph parser (`src/pdf2latex/diagrams/raster_parser.py`) that reconstructs **111 / 130** raster diagrams into editable `tikz-cd` environments (including globular 2-cell natural-transformation diagrams). The remaining **19 / 130** figures (dense/complex diagrams failing strict label/graph quality gates, non-commutative illustrations, and the textless 3-line fan on source page 239) are emitted as deterministic locally generated vector PDF fallbacks (`diagrams/fallback_p*.pdf`), reported separately from semantic `tikz-cd` reconstructions.
+There are `130` 1-bit monochrome bitmap images (`72 dpi` non-antialiased Classic Mac QuickDraw/MacDraw PICT captures embedded in Word 5.1) distributed across `81` pages. Because these bitmaps are exact 1-bit pixel patterns from a fixed Classic Mac font and arrow set (no anti-aliasing or scan noise), the pipeline includes a deterministic exact-hash QuickDraw glyph recognizer (`src/pdf2latex/diagrams/mac_bitmap_font.py`) and geometric raster arrow/graph parser (`src/pdf2latex/diagrams/raster_parser.py`) that reconstructs **113 / 130** raster diagrams into editable `tikz-cd` environments (including globular 2-cell natural-transformation diagrams). The remaining **17 / 130** figures (dense/complex diagrams failing strict label/graph quality gates, non-commutative illustrations, and the textless 3-line fan on source page 239) are emitted as deterministic locally generated vector PDF fallbacks (`diagrams/fallback_p*.pdf`), reported separately from semantic `tikz-cd` reconstructions.
 
 ## 4. Document Hierarchy & Typography
 
@@ -91,7 +91,7 @@ inputs/book.pdf
   -> geometry/     : Coordinate normalization, anchor-weighted baseline clustering, underline binding, vector arrow/overbrace grouping
   -> layout/       : Header/footer filtering, hard-return/outdent list & paragraph grouping, inference-rule & table detection, diagram segmentation
   -> mathematics/  : Structured math AST (Sequence, Symbol, Identifier, Script, Fraction, Overbrace, Underline, Delimited, InferenceRule)
-  -> diagrams/     : Vector diagram graph parser + 72-dpi QuickDraw raster parser -> editable tikz-cd (plus 19 local vector fallbacks)
+  -> diagrams/     : Vector diagram graph parser + 72-dpi QuickDraw raster parser -> editable tikz-cd (plus 17 local vector fallbacks)
   -> document/     : Front matter, Parts, Chapters, Sections, amsthm/faithful environments, BibTeX parser & citation linker, cross-refs
   -> emit/         : Idiomatic (default) and faithful deterministic LaTeX emitter (main.tex, preamble.tex, macros.tex, chapters/, bibliography.bib)
   -> validate/     : 100% glyph accounting, math checks, pdflatex + bibtex + fixed-point makeindex compilation, benchmark & determinism checks

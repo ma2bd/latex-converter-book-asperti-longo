@@ -481,6 +481,28 @@ def _format_token_latex(glyphs: list[_RGlyph]) -> str:
     if not gs:
         return ""
 
+    # Handle `t_{G(...)}` (terminal object in fiber `G(...)`), where the long subscript `G(...)`
+    # outnumbers the single base glyph `t` and would otherwise invert the dominant baseline.
+    if (
+        len(gs) >= 5
+        and gs[0].latex == "t"
+        and gs[1].latex == "G"
+        and gs[2].latex == "("
+        and (gs[1].y1 - gs[0].y1) >= 4.0
+    ):
+        depth = 0
+        close_i: int | None = None
+        for idx_p in range(2, len(gs)):
+            lt = gs[idx_p].latex
+            depth += lt.count("(") - lt.count(")")
+            if depth <= 0:
+                close_i = idx_p
+                break
+        if close_i is not None and close_i >= 3:
+            sub_tex = _format_token_latex(gs[1 : close_i + 1])
+            rest_tex = _format_token_latex(gs[close_i + 1 :]) if close_i + 1 < len(gs) else ""
+            return f"t_{{{sub_tex}}}{rest_tex}"
+
     # Determine dominant baseline `y1` (bottom of non-descender/non-delimiter glyphs)
     # Descenders (`g`, `p`, `q`, `y`, `j`, `\rho`, `\psi`, `\delta`, `\eta`, `\mu`, `\gamma`, `\xi`) hang ~2-3px below baseline.
     _DESCENDERS = {"g", "p", "q", "y", "j", r"\rho", r"\psi", r"\delta", r"\eta", r"\mu", r"\gamma", r"\xi", r"\phi"}
@@ -513,12 +535,18 @@ def _format_token_latex(glyphs: list[_RGlyph]) -> str:
         # Resolve comma vs prime contextually using y-position relative to anchor_y1 (or preceding subscript's y1)
         tok = g.latex
         if g.kind == "comma_or_prime":
-            ref_y1 = anchor_y1
-            if i > 0 and (gs[i - 1].y1 - anchor_y1) >= 2.0:
-                ref_y1 = gs[i - 1].y1
-            tok = "'" if (ref_y1 - g.y1) >= 2.2 else ","
+            # Comma inside `[,]` or before `!` in `(... , !)` is always a comma, never a prime
+            if (i > 0 and gs[i - 1].latex == "[" and i + 1 < len(gs) and gs[i + 1].latex == "]") or (
+                i + 1 < len(gs) and gs[i + 1].latex == "!"
+            ):
+                tok = ","
+            else:
+                ref_y1 = anchor_y1
+                if i > 0 and (gs[i - 1].y1 - anchor_y1) >= 2.0:
+                    ref_y1 = gs[i - 1].y1
+                tok = "'" if (ref_y1 - g.y1) >= 2.2 else ","
             role = "main"
-        elif tok in _TALL_DELIMS or tok in (r"\circ", r"\times", r"\otimes", r"\to", r"\Rightarrow", r"\Leftrightarrow", "+", "="):
+        elif tok in _TALL_DELIMS or tok in (r"\circ", r"\times", r"\otimes", r"\to", r"\cong", r"\Rightarrow", r"\Leftrightarrow", "+", "=", "!"):
             role = "main"
         else:
             ey = g.y1 - 2.0 if tok in _DESCENDERS else g.y1
@@ -542,7 +570,7 @@ def _format_token_latex(glyphs: list[_RGlyph]) -> str:
                 ti = gi.latex
                 if gi.kind == "comma_or_prime":
                     ri = "main"
-                elif ti in _TALL_DELIMS or ti in (r"\circ", r"\times", r"\otimes", r"\to", r"\Rightarrow", "+", "="):
+                elif ti in _TALL_DELIMS or ti in (r"\circ", r"\times", r"\otimes", r"\to", r"\cong", r"\Rightarrow", "+", "=", "!"):
                     ri = "main"
                 else:
                     eyi = gi.y1 - 2.0 if ti in _DESCENDERS else gi.y1
@@ -581,6 +609,8 @@ def _format_token_latex(glyphs: list[_RGlyph]) -> str:
     res = re.sub(r"([A-Za-z0-9\}\)])'([_^]\{)", r"{\1'}\2", res)
     res = re.sub(r"(_\{[^{}]*\})(_\{)", r"{\1}\2", res)
     res = re.sub(r"(\^\{[^{}]*\})(\^\{)", r"{\1}\2", res)
+    # Normalize `[,]0` -> `[,]_{0}` and `\mathrm{id}\Omega` -> `\mathrm{id}_{\Omega}`
+    res = res.replace("[,]0", "[,]_{0}").replace(r"\mathrm{id}\Omega", r"\mathrm{id}_{\Omega}")
     # Tidy common multi-letter math identifiers in diagrams
     for raw_w, tex_w in (
         ("eval", r"\mathrm{eval}"),
@@ -760,6 +790,24 @@ def parse_raster_diagram(doc: pymupdf.Document, image: RasterImage) -> RasterDia
                     )
                 )
                 break
+    # Fuse `\sim` stacked directly above `=` into `\cong`!
+    fused_sim_idxs: set[int] = set()
+    for eq_rg in rglyphs:
+        if eq_rg.latex != "=":
+            continue
+        for si, sim_rg in enumerate(rglyphs):
+            if si in fused_sim_idxs or sim_rg.latex != r"\sim":
+                continue
+            if abs(sim_rg.bbox.cx - eq_rg.bbox.cx) <= 2.5 and 0.5 <= (eq_rg.y0 - sim_rg.y1) <= 4.5:
+                fused_sim_idxs.add(si)
+                eq_rg.x0 = min(eq_rg.x0, sim_rg.x0)
+                eq_rg.y0 = min(eq_rg.y0, sim_rg.y0)
+                eq_rg.x1 = max(eq_rg.x1, sim_rg.x1)
+                eq_rg.y1 = max(eq_rg.y1, sim_rg.y1)
+                eq_rg.latex = r"\cong"
+                break
+    if fused_sim_idxs:
+        rglyphs = [rg for idx_r, rg in enumerate(rglyphs) if idx_r not in fused_sim_idxs]
     for c in rem_dash_comps:
         if id(c) not in used_dash_ids and id(c) not in used_eq_dash and c.spec is not None:
             if c.spec.kind == "dash_h" and c.w <= 7:
@@ -862,7 +910,17 @@ def parse_raster_diagram(doc: pymupdf.Document, image: RasterImage) -> RasterDia
                 b2 = rglyphs[j].bbox
                 h_gap = max(0.0, max(b1.x0 - b2.x1, b2.x0 - b1.x1))
                 same_band = abs(b1.cy - b2.cy) <= (10.5 if h_gap <= 3.5 else 7.5)
-                if same_band and h_gap <= 6.5:
+                # Inline binary/relation operators (`\to`, `\cong`, etc.) inside compound node formulas
+                # occasionally carry 7–8.5px of QuickDraw padding (e.g. `(\forall_0 \circ fst \to eval)`).
+                max_h_gap = (
+                    9.0
+                    if (
+                        rglyphs[cur].latex in (r"\to", r"\cong", r"\Leftrightarrow")
+                        or rglyphs[j].latex in (r"\to", r"\cong", r"\Leftrightarrow")
+                    )
+                    else 6.5
+                )
+                if same_band and h_gap <= max_h_gap:
                     # Do not merge across a vertical arrow shaft separating two tokens
                     gap_x0, gap_x1 = min(b1.x1, b2.x1), max(b1.x0, b2.x0)
                     mid_y = (b1.cy + b2.cy) * 0.5
@@ -1251,6 +1309,30 @@ def parse_raster_diagram(doc: pymupdf.Document, image: RasterImage) -> RasterDia
             labeled = sum(1 for e in edges if e["label"])
             if unlabeled >= 2 and labeled >= 3:
                 return RasterDiagramResult(image.image_id, image.page, False, reason="dense_graph_missing_labels")
+
+        # Align nodes connected by a strictly vertical arrow into the same grid column when wide
+        # node labels shifted their bounding-box centers apart (e.g. `p289_i01` vertical `h x id`).
+        occupied = {(n[0], n[1]) for n in nodes}
+        for e in edges:
+            a = e["arrow"]
+            if abs(a.tail[0] - a.head[0]) <= 5.0 and abs(a.tail[1] - a.head[1]) >= 20.0:
+                si, di = e["src"], e["dst"]
+                sr, sc, sbb, stex = nodes[si]
+                dr, dc, dbb, dtex = nodes[di]
+                if sr != dr and sc != dc:
+                    target_c = min(sc, dc)
+                    if sc != target_c and (sr, target_c) not in occupied:
+                        occupied.discard((sr, sc))
+                        occupied.add((sr, target_c))
+                        nodes[si] = (sr, target_c, sbb, stex)
+                    elif dc != target_c and (dr, target_c) not in occupied:
+                        occupied.discard((dr, dc))
+                        occupied.add((dr, target_c))
+                        nodes[di] = (dr, target_c, dbb, dtex)
+        used_cols = sorted({n[1] for n in nodes})
+        if used_cols != list(range(len(used_cols))):
+            col_remap = {c: idx for idx, c in enumerate(used_cols)}
+            nodes = [(r, col_remap[c], bb, tex) for r, c, bb, tex in nodes]
 
         # Serialize cluster to tikz-cd
         # First detect canonical globular 2-cell natural-transformation patterns:
