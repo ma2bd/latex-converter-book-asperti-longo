@@ -220,27 +220,34 @@ def compile_latex(main_tex: Path, passes: int = 2) -> CompilationResult:
     last_rc = proc.returncode
 
     if last_rc == 0:
-        # Run bibtex if bibliography.bib exists and .aux references \bibdata
+        # Step 2: Run bibtex if bibliography.bib exists and .aux references \bibdata
         aux_path = work_dir / f"{stem}.aux"
         bib_path = work_dir / "bibliography.bib"
-        ran_aux_tool = False
+        ran_bib = False
         if bib_path.exists() and aux_path.exists() and r"\bibdata" in aux_path.read_text(encoding="latin1", errors="replace"):
             subprocess.run(["bibtex", stem], cwd=work_dir, env=env, capture_output=True, text=True, check=False)
-            ran_aux_tool = True
+            ran_bib = True
 
-        # Run makeindex if .idx exists and is non-empty
-        idx_path = work_dir / f"{stem}.idx"
-        if idx_path.exists() and idx_path.stat().st_size > 0:
-            subprocess.run(["makeindex", idx_path.name], cwd=work_dir, env=env, capture_output=True, text=True, check=False)
-            ran_aux_tool = True
-
-        # Remaining passes to resolve TOC, \cref, \citet, and index page numbers
-        rem_passes = max(passes - 1, 2 if ran_aux_tool else 1)
-        for _ in range(rem_passes):
+        # Step 3: Run pdflatex after bibtex so citations, \cref, and TOC widths stabilize BEFORE indexing!
+        stabilize_passes = max(passes - 1, 2 if ran_bib else 1)
+        for _ in range(stabilize_passes):
             proc = subprocess.run(pdf_cmd, cwd=work_dir, env=env, capture_output=True, text=True, check=False)
             last_rc = proc.returncode
             if last_rc != 0:
                 break
+
+        # Step 4: Run makeindex on the stabilized .idx, then re-run pdflatex until .idx reaches a fixed point
+        idx_path = work_dir / f"{stem}.idx"
+        if last_rc == 0 and idx_path.exists() and idx_path.stat().st_size > 0:
+            for _ in range(2):
+                idx_before = idx_path.read_bytes()
+                subprocess.run(["makeindex", idx_path.name], cwd=work_dir, env=env, capture_output=True, text=True, check=False)
+                proc = subprocess.run(pdf_cmd, cwd=work_dir, env=env, capture_output=True, text=True, check=False)
+                last_rc = proc.returncode
+                if last_rc != 0:
+                    break
+                if idx_path.exists() and idx_path.read_bytes() == idx_before:
+                    break
 
     log_path = main_tex.with_suffix(".log")
     log_text = log_path.read_text(encoding="latin1", errors="replace") if log_path.exists() else ""
