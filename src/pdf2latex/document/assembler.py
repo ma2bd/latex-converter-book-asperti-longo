@@ -248,16 +248,21 @@ def _render_blocks_to_latex(
             chapter.theorem_count += 1
 
             is_formal = env_type in _FORMAL_STATEMENT_ENVS
+            opt_title = str(blk.meta.get("title", "")).strip()
             if idiomatic:
                 tex_env = env_type if env_type in (
                     "definition", "proposition", "lemma", "theorem", "corollary",
                     "remark", "example", "exercise",
                 ) else "remark"
-                out.append(f"\\begin{{{tex_env}}}")
+                if opt_title:
+                    out.append(f"\\begin{{{tex_env}}}[{opt_title}]")
+                else:
+                    out.append(f"\\begin{{{tex_env}}}")
                 out.append(f"\\label{{{lbl}}}")
             else:
                 tex_env = "bookformal" if is_formal else "bookremark"
-                out.append(f"\\begin{{{tex_env}}}{{{display_name}}}{{{num}}}")
+                disp = opt_title or display_name
+                out.append(f"\\begin{{{tex_env}}}{{{disp}}}{{{num}}}")
                 out.append(f"\\label{{{lbl}}}")
             if blk.latex:
                 out.append(blk.latex)

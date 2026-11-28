@@ -211,6 +211,9 @@ def _idiomatic_math_expr(expr: str) -> str:
     # 4b. Unary prefix `\setminus g(n)` (source Word 5.1 `\g(n)` shorthand for inverse/negated map) -> `\bar{g}(n)`
     s = re.sub(r"(?:^|(?<=[=,(\s]))\\setminus\s*([a-z])(?=\()", r"\\bar{\1}", s)
 
+    # 4c. Semantic satisfaction `|=` -> `\models` (e.g., `TS_A |= M = N`)
+    s = re.sub(r"(?<!\\)\|=\s*", lambda _: r"\models ", s)
+
     # 5. Set comprehensions `\{ x / P(x) \}` and `\{ x | P(x) \}` -> `\{ x \mid P(x) \}`
     s = _rewrite_set_comprehensions(s)
 
@@ -237,8 +240,11 @@ def _promote_defined_terms(line: str) -> str:
     """Inside definition environments, convert bold defined phrases (`\\textbf{pullback}`) into `\\defined{pullback}`."""
     def repl(m: re.Match[str]) -> str:
         inner = m.group(1).strip()
-        # Skip single-letter category names, math-only bold, or very long sentences
-        if not inner or len(inner) < 3 or len(inner) > 45 or "$" in inner or "\\" in inner:
+        # Normalize bold semantic interpretation brackets `\textbf{[ ]}` -> `$[\,]$` (never slanted `\emph{[ ]}`)
+        if inner in ("[ ]", "[]"):
+            return r"$[\,]$"
+        # Skip non-alphabetic notation, single-letter names, math-only bold, or very long sentences
+        if not inner or len(inner) < 3 or len(inner) > 45 or "$" in inner or "\\" in inner or not any(c.isalpha() for c in inner):
             return m.group(0)
         # Skip known category names like `\textbf{Set}`, `\textbf{Cat}`, `\textbf{EN}`
         if inner in _CAT_MACRO_NAMES:
@@ -468,6 +474,7 @@ def idiomatic_transform_lines(lines: list[str]) -> list[str]:
                 new_segs.append("$" + _idiomatic_math_expr(seg[1:-1]) + "$")
             else:
                 p = _promote_defined_terms(seg) if in_definition else seg
+                p = re.sub(r"\\textbf\{\[\s*\]\}", lambda _: r"$[\,]$", p)
                 p = re.sub(r"\bi\.e\.", r"\\ie{}", p)
                 p = re.sub(r"\be\.g\.", r"\\eg{}", p)
                 new_segs.append(p)

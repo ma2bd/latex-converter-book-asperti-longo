@@ -30,10 +30,13 @@ from pdf2latex.model import BBox, Disposition, Glyph, PageIR, RasterImage
 from pdf2latex.profile import BookProfile
 
 _CHAPTER_RE = re.compile(r"^Chapter\s+(\d+)\s*$")
-_SUBSECTION_RE = re.compile(r"^(\d+\.\d+\.\d+)\.?\s+(.+)$")
+_SUBSECTION_RE = re.compile(r"^(\d+\.\d+\.\d+)(?:\.?\s+|\.(?=[A-Z]))(.+)$")
 _SECTION_RE = re.compile(r"^(\d+\.\d+)\.?\s+(.+)$")
 _NUMBERED_THEOREM_RE = re.compile(
     r"^(\d+\.\d+(?:\.\d+){1,2})\.?\s+(Definition|Proposition|Lemma|Theorem|Corollary|Remark|Remarks|Example|Examples|Exercise|Exercises|Fact|Observation)\.?\s*(.*)$"
+)
+_NAMED_THEOREM_RE = re.compile(
+    r"^(\d+\.\d+\.\d+)\.?\s+((?:[A-Z][a-z]+\s+){1,2})(Lemma|Theorem|Proposition|Corollary|Definition)(?:\s*(\([A-Z]+\)))?\.?\s*(.*)$"
 )
 _UNNUMBERED_ENV_RE = re.compile(
     r"^(Definition|Proposition|Lemma|Theorem|Corollary|Remark|Remarks|Example|Examples|Exercise|Exercises|Conventions|Notation|References|Note)\b[.:]?\s*(.*)$"
@@ -124,6 +127,31 @@ _DISPLAY_MATH_ID_WHITELIST = {
 }
 
 
+_SIDE_JUSTIFICATION_STARTERS = {
+    "by", "where", "since", "via", "as", "for", "if", "with", "when", "from", "using", "because",
+}
+
+
+def _strip_side_comment_preview(line: VisualLine) -> str:
+    """Read-only helper returning the math portion of a display line before any wide-gap justification comment."""
+    non_sp = [(idx, it) for idx, it in enumerate(line.items) if it.glyph.char.strip()]
+    if len(non_sp) < 4:
+        return line.stripped_text
+    for k in range(len(non_sp) - 1):
+        idx_a, a = non_sp[k]
+        idx_b, b = non_sp[k + 1]
+        gap = b.glyph.bbox.x0 - a.glyph.bbox.x1
+        if gap >= 5.5:
+            tail_txt = "".join(it.glyph.char for it in line.items[idx_b:]).strip()
+            words = re.findall(r"[A-Za-z]+", tail_txt)
+            if words and (
+                (gap >= 12.0 and words[0].lower() in _SIDE_JUSTIFICATION_STARTERS and len(words) >= 2)
+                or (words[0].lower() in ("by", "where", "since", "via") and len(words) >= 2)
+            ):
+                return "".join(it.glyph.char for it in line.items[: idx_a + 1]).strip()
+    return line.stripped_text
+
+
 def _is_display_math_line(line: VisualLine) -> bool:
     """Heuristic (geometric + glyph-font based) to classify an indented pure-math display line."""
     txt = line.stripped_text
@@ -140,8 +168,11 @@ def _is_display_math_line(line: VisualLine) -> bool:
     ends_with_rel = txt[-1] in ("=", "\u2245", "\u2261") and len(txt) <= 45
     if line.x0 < (54.0 if ends_with_rel else (62.0 if starts_with_rel else 85.0)):
         return False
+    # When checking prose stopwords on a display line, ignore any right-hand side justification comment
+    # (which `parse_display_math_line` splits off into `\qquad \text{...}`).
+    math_txt = _strip_side_comment_preview(line) if starts_with_rel else txt
     # Detect prose words (2+ lowercase English words excluding known math identifiers)
-    raw_words = re.findall(r"[A-Za-z]+", txt)
+    raw_words = re.findall(r"[A-Za-z]+", math_txt)
     words_ge4 = [w for w in raw_words if len(w) >= 4 and w not in _DISPLAY_MATH_ID_WHITELIST and not w.isupper()]
     if len(words_ge4) >= 5 or any(w.lower() in _PROSE_STOPWORDS_IN_DISPLAY for w in words_ge4):
         return False
@@ -168,10 +199,10 @@ def _is_display_math_line(line: VisualLine) -> bool:
         return False
     if starts_with_rel and max_prose_run >= 4:
         return False
-    # Count math indicators (symbol glyphs, scripts, =, ->, : , <, >)
+    # Count math indicators (leading relation `= a`/`= Kx`, symbol glyphs, scripts, operators)
     sym_cnt = sum(1 for it in line.items if it.glyph.is_symbol or it.role != ScriptRole.MAIN or it.glyph.codepoint == 0x02DA)
-    op_cnt = sum(1 for ch in txt if ch in "=<>+-:")
-    return (sym_cnt >= 1 or op_cnt >= 2) and len(words_ge4) <= 4
+    op_cnt = sum(1 for ch in math_txt if ch in "=<>+-:")
+    return (starts_with_rel or sym_cnt >= 1 or op_cnt >= 2) and len(words_ge4) <= 4
 
 
 def _extract_underscore_bars(line: VisualLine) -> list[tuple[BBox, list[Glyph]]]:
@@ -774,12 +805,24 @@ def analyze_page_layout(
             i += 1
             continue
 
-        # Subsection heading (`2.4.1 Scott Domains`)
+        # Subsection heading (`2.4.1 Scott Domains` in 14pt bold, OR 12pt all-bold standalone subsections like `8.3.1 Logical Alphabet`)
         m_sub = _SUBSECTION_RE.match(txt)
-        if m_sub and ln.dominant_size >= 13.5 and ln.is_mostly_bold:
+        is_all_bold = bool(ln.items) and all(it.glyph.is_bold for it in ln.items if it.glyph.char.isalpha())
+        is_12pt_subsection = (
+            m_sub is not None
+            and is_all_bold
+            and ln.x0 <= 68.0
+            and len(txt) <= 50
+            and not txt.endswith(".")
+            and not _NUMBERED_THEOREM_RE.match(txt)
+            and not _NAMED_THEOREM_RE.match(txt)
+        )
+        if m_sub and ((ln.dominant_size >= 13.5 and ln.is_mostly_bold) or is_12pt_subsection):
             num = m_sub.group(1)
             prefix_len = len(txt) - len(m_sub.group(2).lstrip())
             title_s = _serialize_heading_title(ln, prefix_len, profile)
+            # Clean `W.F.Formulae` -> `W.F. Formulae`
+            title_s = re.sub(r"([A-Z]\.)([A-Z][a-z])", r"\1 \2", title_s)
             blocks.append(
                 LayoutBlock(
                     kind="subsection_heading",
@@ -929,16 +972,30 @@ def analyze_page_layout(
             i = j
             continue
 
-        # Numbered theorem-like header (`1.1.1 Definition ...`)
+        # Numbered theorem-like header (`1.1.1 Definition ...`) or named theorem (`2.6.7 Pullback Lemma (PBL) ...`)
         m_thm = _NUMBERED_THEOREM_RE.match(txt)
-        if m_thm and ln.items and ln.items[0].glyph.is_bold:
-            num, env_name = m_thm.group(1), m_thm.group(2)
-            # Strip the leading `<num> <env_name>.?` glyphs cleanly by character count
-            prefix_len = len(txt) - len(m_thm.group(3))
+        m_named = _NAMED_THEOREM_RE.match(txt) if not m_thm else None
+        if (m_thm or m_named) and ln.items and ln.items[0].glyph.is_bold:
+            if m_thm:
+                num, env_name, rest_txt = m_thm.group(1), m_thm.group(2), m_thm.group(3)
+                thm_title = ""
+            else:
+                assert m_named is not None
+                num = m_named.group(1)
+                adj = m_named.group(2).strip()
+                env_name = m_named.group(3)
+                abbrev = (m_named.group(4) or "").strip()
+                rest_txt = m_named.group(5)
+                thm_title = f"{adj} {env_name}" + (f" {abbrev}" if abbrev else "")
+            # Strip the leading header prefix glyphs cleanly by character count
+            prefix_len = len(txt) - len(rest_txt)
             body_lines, next_i, has_qed, bb = _collect_paragraph_lines(
                 lines, i, consumed_line_idxs, profile, allow_italic_continuation=True
             )
             body_tex = _serialize_lines_with_prefix_stripped(body_lines, prefix_len, profile, default_italic=True)
+            meta_d: dict[str, Any] = {"number": num, "env": env_name.lower()}
+            if thm_title:
+                meta_d["title"] = thm_title
             blocks.append(
                 LayoutBlock(
                     kind="theorem_start",
@@ -948,7 +1005,7 @@ def analyze_page_layout(
                     bbox=bb,
                     latex=body_tex,
                     raw_text=txt,
-                    meta={"number": num, "env": env_name.lower()},
+                    meta=meta_d,
                     has_qed=has_qed,
                     is_italic_body=body_lines[-1].is_mostly_italic,
                 )
@@ -1224,7 +1281,7 @@ def _collect_paragraph_lines(
             break
         if _CHAPTER_RE.match(ntxt) or _SECTION_RE.match(ntxt) or _SUBSECTION_RE.match(ntxt):
             break
-        if (_NUMBERED_THEOREM_RE.match(ntxt) or _PROOF_RE.match(ntxt) or _UNNUMBERED_ENV_RE.match(ntxt)) and nxt.items and nxt.items[0].glyph.is_bold:
+        if (_NUMBERED_THEOREM_RE.match(ntxt) or _NAMED_THEOREM_RE.match(ntxt) or _PROOF_RE.match(ntxt) or _UNNUMBERED_ENV_RE.match(ntxt)) and nxt.items and nxt.items[0].glyph.is_bold:
             break
         if stop_on_list and _LIST_ITEM_RE.match(ntxt):
             break

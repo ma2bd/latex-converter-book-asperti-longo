@@ -297,3 +297,39 @@ def test_parenthetical_math_remark_not_glued_to_variable() -> None:
     segs2, _ = parse_mixed_line(ln2, profile)
     out2 = serialize_mixed_segments(segs2)
     assert r"\mathbf{b}(\mathbf{C})" not in out2
+
+
+def test_short_continuation_and_justified_rhs_are_display_math() -> None:
+    from pdf2latex.geometry import build_visual_lines
+    from pdf2latex.layout.analyzer import _is_display_math_line
+    from pdf2latex.profile import load_profile
+
+    profile = load_profile()
+
+    def make_ln(text: str, x0: float = 120.0) -> object:
+        gs = []
+        cx = x0
+        for idx, ch in enumerate(text):
+            w = 5.5 if ch != " " else 3.5
+            gs.append(
+                Glyph(
+                    glyph_id=f"p001_eq{idx}",
+                    page=1,
+                    char=ch,
+                    codepoint=ord(ch),
+                    font="Times-Roman",
+                    size=12.0,
+                    flags=0,
+                    bbox=BBox(cx, 90.0, cx + w, 102.0),
+                    origin_x=cx,
+                    baseline_y=100.0,
+                    color=0,
+                    render_order=idx,
+                )
+            )
+            cx += w
+        return build_visual_lines(gs, page=1, profile=profile)[0]
+
+    assert _is_display_math_line(make_ln("= a")) is True
+    assert _is_display_math_line(make_ln("= Kx")) is True
+    assert _is_display_math_line(make_ln("= T(f)     since T is a functor")) is True
