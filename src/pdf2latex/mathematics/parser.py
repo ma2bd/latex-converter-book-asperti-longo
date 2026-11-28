@@ -1063,7 +1063,11 @@ def parse_mixed_line(
                     if a.text not in ("is", "in", "of", "to", "or", "if", "as", "by", "on", "be", "an", "at"):
                         is_math[idx] = True
 
-    # Bridge space runs between two math atoms into the same math span (if gap isn't a huge tab gap)
+    # Bridge space runs between two math atoms into the same math span (if gap isn't a huge tab gap),
+    # EXCEPT when a non-operator math expression is followed by a space and a parenthetical math remark
+    # like `of b (a<b)` or `g∘h=id (h'∘g'=id)` (which should stay `$b$ $(a<b)$`, not `$b(a<b)$`!).
+    _BRIDGE_ALLOW_PAREN_PREV = set("=<>+-:,;([{" + "\u2192\u21d2\u2208\u2286\u2282\u2245\u2261\u2264\u2265\u2260\u00d7\u2297\u2295\u222a\u2229\u02da\u00b0\u2200\u2203\u22a2!\u00ac\u039b\u03bb")
+    _PAREN_REL_CHARS = set("=<>:" + "\u2192\u21d2\u2208\u2286\u2282\u2245\u2261\u2264\u2265\u2260")
     idx = 0
     while idx < len(atoms):
         if atoms[idx].kind == "space":
@@ -1072,8 +1076,32 @@ def parse_mixed_line(
                 j_sp += 1
             if idx > 0 and j_sp < len(atoms) and is_math[idx - 1] and is_math[j_sp]:
                 if atoms[j_sp].x0 - atoms[idx - 1].x1 <= 18.0:
-                    for k in range(idx, j_sp):
-                        is_math[k] = True
+                    block_paren_bridge = False
+                    if atoms[j_sp].text == "(":
+                        prev_a = atoms[idx - 1]
+                        prev_last = prev_a.glyphs[-1].char if prev_a.glyphs else (prev_a.text[-1] if prev_a.text else "")
+                        if prev_last not in _BRIDGE_ALLOW_PAREN_PREV:
+                            # Check if the parenthesized group contains a relation (`a<b`, `F: c->d`, `=P_c`, `a≅b`)
+                            # or is a standalone parenthetical notation remark at end of clause
+                            depth_p = 0
+                            has_rel = False
+                            close_p: int | None = None
+                            for k in range(j_sp, min(len(atoms), j_sp + 30)):
+                                for gg in atoms[k].glyphs:
+                                    if gg.char == "(":
+                                        depth_p += 1
+                                    elif gg.char == ")":
+                                        depth_p -= 1
+                                    elif gg.char in _PAREN_REL_CHARS:
+                                        has_rel = True
+                                if depth_p <= 0 and k >= j_sp:
+                                    close_p = k
+                                    break
+                            if close_p is not None and has_rel:
+                                block_paren_bridge = True
+                    if not block_paren_bridge:
+                        for k in range(idx, j_sp):
+                            is_math[k] = True
             idx = j_sp
         else:
             idx += 1

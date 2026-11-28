@@ -234,3 +234,38 @@ def test_list_item_stops_before_outdented_paragraph() -> None:
     grp, next_i, _, _ = _collect_paragraph_lines(lines, 0, set(), load_profile(), stop_on_list=True)
     assert len(grp) == 1
     assert next_i == 1
+
+
+def test_parenthetical_math_remark_not_glued_to_variable() -> None:
+    from pdf2latex.geometry import build_visual_lines
+    from pdf2latex.mathematics import parse_mixed_line, serialize_mixed_segments
+    from pdf2latex.profile import load_profile
+
+    text = "retract of b (a<b)"
+    gs = []
+    cx = 58.0
+    for idx, ch in enumerate(text):
+        w = 5.5 if ch != " " else 3.2
+        gs.append(
+            Glyph(
+                glyph_id=f"p001_r{idx}",
+                page=1,
+                char=ch,
+                codepoint=ord(ch),
+                font="Times-Roman",
+                size=12.0,
+                flags=0,
+                bbox=BBox(cx, 90.0, cx + w, 102.0),
+                origin_x=cx,
+                baseline_y=100.0,
+                color=0,
+                render_order=idx,
+            )
+        )
+        cx += w
+    profile = load_profile()
+    ln = build_visual_lines(gs, page=1, profile=profile)[0]
+    segs, _ = parse_mixed_line(ln, profile)
+    out = serialize_mixed_segments(segs)
+    assert "$b$ $(a<b)$" in out or "$b$ ($a<b$)" in out
+    assert "$b(a<b)$" not in out
