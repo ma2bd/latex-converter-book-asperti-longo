@@ -76,7 +76,7 @@ build/latex/
 ├── chapters/
 │   └── ch01.tex ... ch12.tex
 ├── diagrams/
-│   └── fallback_p*.pdf       # deterministic local vector fallbacks (17 complex/non-commutative figures)
+│   └── fallback_p*.pdf       # deterministic local vector fallbacks (3 complex/non-commutative figures)
 └── bibliography.bib          # genuine BibTeX database (or bibliography.tex in --style faithful mode)
 ```
 
@@ -198,16 +198,16 @@ Verified against `inputs/book.pdf` (SHA-256 `24d6d859...8baf0`):
 | Document structure | Front matter, Parts I–II, `12` chapters, `62` sections, `443` theorem-like environments (`amsthm`), `116` proofs, `165` BibTeX entries (`84` `\citet` links), `214` indexed defined terms (`makeindex`), `99` inference rules (`80` `mathpar`), `2` multi-column tables |
 | Semantic idiomatic upgrades | `275` `\cref`/`\Cref` links, `2,146` `\cat{...}`, `767` `\id`, `1,340` `\colon`, `237` `align*` derivations |
 | Semantic vector diagrams (`tikz-cd`) | `11 / 11` reconstructed |
-| Semantic 1-bit raster diagrams (`tikz-cd`) | `113 / 130` reconstructed deterministically from QuickDraw 72-dpi bitmaps |
-| Diagram local vector fallbacks | `17 / 130` (complex/non-commutative figures failing strict `tikz-cd` quality gates; reported separately) |
+| Semantic 1-bit raster diagrams (`tikz-cd`) | `127 / 130` reconstructed deterministically from QuickDraw 72-dpi bitmaps |
+| Diagram local vector fallbacks | `3 / 130` (`p141_i01` 2-cell cube, `p165_i01` double 3D cube, `p239_i01` textless 3-line fan; reported separately) |
 | Representative benchmark | `20 / 20` pages passed |
-| LaTeX compilation (`pdflatex` + `bibtex` + `makeindex`) | Exit `0`, `238` pages, `0` errors, `0` missing characters, `0` undefined references (both `--style idiomatic` and `--style faithful`) |
-| Byte-for-byte determinism | `identical=True` across all `35` generated files |
+| LaTeX compilation (`pdflatex` + `bibtex` + `makeindex`) | Exit `0`, `237` pages, `0` errors, `0` missing characters, `0` undefined references (both `--style idiomatic` and `--style faithful`) |
+| Byte-for-byte determinism | `identical=True` across all `21` generated files |
 | Synthetic & unit test suite (`pytest`) | `17 / 17` passed |
 
 ## Known Limitations
 
-- **17 raster diagram fallbacks (`diagrams/fallback_p*.pdf`)**: 17 of the 130 72-dpi QuickDraw raster figures (dense multi-arrow diagrams failing strict label/graph quality gates, non-commutative illustrations, and the textless 3-line fan on source p. 239) are emitted as deterministic local vector PDF fallbacks and reported separately from semantic `tikz-cd` reconstructions.
+- **3 raster diagram fallbacks (`diagrams/fallback_p*.pdf`)**: 3 of the 130 72-dpi QuickDraw raster figures (`p141_i01` 2-cell natural-transformation cube, `p165_i01` 16-node double 3D cube, and `p239_i01` textless 3-line fan) are emitted as deterministic local vector PDF fallbacks and reported separately from semantic `tikz-cd` reconstructions.
 - **Dense raster diagrams & inline notation edge cases**: A few very dense 72-dpi multi-arrow diagrams (e.g., complex cone/colimit diagrams with overlapping labels) or dense inline expressions may benefit from targeted geometric refinements while remaining editable `tikz-cd` / LaTeX source.
 
 See [docs/technical_report.md](docs/technical_report.md) for the full forensic analysis of the source PDF and pipeline architecture.

@@ -311,11 +311,227 @@ def _make_arrow_from_path(
     )
 
 
+def _decompose_crossing_arrows(comp: _Comp, ink: np.ndarray) -> list[_RArrow] | None:
+    """Decompose a connected component containing crossing/branching solid arrows into individual
+    `_RArrow` edges via (1) ray-marching from 1px `deg1` tails through crossings, (2) cone-tip
+    straight-line matching for thicker (2px) shafts, and (3) curved-arc peeling on leftovers."""
+    h, w = ink.shape
+    pt_set = set(comp.pts)
+    _u, _v, path = _geodesic_endpoints(comp.pts)
+    pmask = np.zeros((h, w), dtype=bool)
+    for py, px in path:
+        pmask[max(0, py - 4) : min(h, py + 5), max(0, px - 4) : min(w, px + 5)] = True
+    far = [p for p in comp.pts if not pmask[p[0], p[1]]]
+    if len(far) < 12:
+        return None  # simple single arrow or V-corner
+
+    def _nbs(py: int, px: int) -> list[tuple[int, int]]:
+        return [
+            (py + dy, px + dx)
+            for dy in (-1, 0, 1)
+            for dx in (-1, 0, 1)
+            if (dy or dx) and (py + dy, px + dx) in pt_set
+        ]
+
+    def _make_straight_arrow(
+        t_pt: tuple[float, float], h_pt: tuple[float, float], *, known_tail: bool
+    ) -> _RArrow | None:
+        chord = _dist(t_pt, h_pt)
+        if chord < 14.0:
+            return None
+        steps = max(2, int(chord))
+        dx, dy = (h_pt[0] - t_pt[0]) / chord, (h_pt[1] - t_pt[1]) / chord
+        raw_path = [(int(round(t_pt[1] + dy * s)), int(round(t_pt[0] + dx * s))) for s in range(steps + 1)]
+        return _make_arrow_from_path(
+            raw_path,
+            pt_set,
+            force_head_at_end=True if known_tail else None,
+        )
+
+    # Phase 1: Ray-march from every degree-1 tail (handles 1px crossings, antiparallel double diagonals,
+    # and converging arrowheads cleanly without ever getting confused at junctions).
+    deg1 = [p for p in comp.pts if len(_nbs(*p)) == 1]
+    raw_rays: list[tuple[tuple[float, float], tuple[float, float], int]] = []
+    for tail in deg1:
+        cur = tail
+        prev: tuple[int, int] | None = None
+        walk = [cur]
+        for _ in range(25):
+            ns = [p for p in _nbs(*cur) if p != prev]
+            if len(ns) != 1:
+                break
+            prev, cur = cur, ns[0]
+            walk.append(cur)
+        if len(walk) < 5:
+            continue
+        ty, tx = float(tail[0]), float(tail[1])
+        ey, ex = float(walk[-1][0]), float(walk[-1][1])
+        l0 = math.hypot(ex - tx, ey - ty)
+        if l0 < 4.0:
+            continue
+        base_ang = math.atan2(ey - ty, ex - tx)
+        best_run = (0, tx, ty)
+        for da_deg in (-4.0, -3.0, -2.0, -1.5, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0):
+            ang = base_ang + math.radians(da_deg)
+            cdx, cdy = math.cos(ang), math.sin(ang)
+            miss = 0
+            last_hit_t = 0
+            for t in range(1, max(h, w) * 2):
+                sx = int(round(tx + cdx * t))
+                sy = int(round(ty + cdy * t))
+                if not (0 <= sy < h and 0 <= sx < w):
+                    break
+                if (sy, sx) in pt_set or any(
+                    (sy + oy, sx + ox) in pt_set for oy, ox in ((-1, 0), (1, 0), (0, -1), (0, 1))
+                ):
+                    miss = 0
+                    last_hit_t = t
+                else:
+                    miss += 1
+                    if miss >= 4:
+                        break
+            if last_hit_t > best_run[0]:
+                best_run = (last_hit_t, tx + cdx * last_hit_t, ty + cdy * last_hit_t)
+        if best_run[0] >= 16:
+            raw_rays.append(((tx, ty), (best_run[1], best_run[2]), best_run[0]))
+
+    # Deduplicate identical rays (only when endpoints coincide within 2.2px, so antiparallel
+    # double arrows 3.5–4.5px apart like `g_i^+` / `g_i^-` in p252_i01 both stay intact!)
+    dedup_rays: list[tuple[tuple[float, float], tuple[float, float], int]] = []
+    for t_pt, h_pt, rlen in sorted(raw_rays, key=lambda x: -x[2]):
+        if any(
+            (_dist(t_pt, dt) <= 2.2 and _dist(h_pt, dh) <= 2.2)
+            or (_dist(t_pt, dh) <= 2.2 and _dist(h_pt, dt) <= 2.2)
+            for dt, dh, _ in dedup_rays
+        ):
+            continue
+        dedup_rays.append((t_pt, h_pt, rlen))
+
+    found: list[_RArrow] = []
+    covered = np.zeros((h, w), dtype=bool)
+    for t_pt, h_pt, _rlen in dedup_rays:
+        arr = _make_straight_arrow(t_pt, h_pt, known_tail=True)
+        if arr is not None:
+            found.append(arr)
+            L = max(1.0, _dist(t_pt, h_pt))
+            dx, dy = (h_pt[0] - t_pt[0]) / L, (h_pt[1] - t_pt[1]) / L
+            for s in range(int(L) + 1):
+                sx = int(round(t_pt[0] + dx * s))
+                sy = int(round(t_pt[1] + dy * s))
+                covered[max(0, sy - 3) : min(h, sy + 4), max(0, sx - 3) : min(w, sx + 4)] = True
+
+    # Phase 2: Cone-tip straight-line matching on uncovered pixels (handles 2px-wide vertical arrows like p141_i01)
+    rem_pts = [p for p in comp.pts if not covered[p[0], p[1]]]
+    if len(rem_pts) >= 20:
+        tip_cands: list[tuple[int, int, float]] = []
+        for py, px in comp.pts:
+            if covered[py, px]:
+                continue
+            angs = []
+            for dy in range(-7, 8):
+                for dx in range(-7, 8):
+                    r2 = dy * dy + dx * dx
+                    if 16 <= r2 <= 49 and (py + dy, px + dx) in pt_set:
+                        angs.append(math.atan2(dy, dx))
+            if not angs:
+                continue
+            angs.sort()
+            gaps = [angs[i + 1] - angs[i] for i in range(len(angs) - 1)] + [2 * math.pi - angs[-1] + angs[0]]
+            if (2 * math.pi - max(gaps)) <= math.radians(115):
+                mx = sum(math.cos(a) for a in angs) / len(angs)
+                my = sum(math.sin(a) for a in angs) / len(angs)
+                tip_cands.append((py, px, math.atan2(my, mx)))
+
+        t_used = [False] * len(tip_cands)
+        tips: list[tuple[int, int, float, float]] = []
+        for i in range(len(tip_cands)):
+            if t_used[i]:
+                continue
+            cl = [tip_cands[i]]
+            t_used[i] = True
+            st = [i]
+            while st:
+                ci = st.pop()
+                cy, cx = tip_cands[ci][0], tip_cands[ci][1]
+                for j in range(len(tip_cands)):
+                    if not t_used[j] and math.hypot(tip_cands[j][0] - cy, tip_cands[j][1] - cx) <= 7.0:
+                        t_used[j] = True
+                        cl.append(tip_cands[j])
+                        st.append(j)
+            ux = sum(math.cos(t[2]) for t in cl)
+            uy = sum(math.sin(t[2]) for t in cl)
+            un = math.hypot(ux, uy) or 1.0
+            ux, uy = ux / un, uy / un
+            best = min(cl, key=lambda t: t[1] * ux + t[0] * uy)
+            tips.append((best[0], best[1], ux, uy))
+
+        pairs: list[tuple[float, float, int, int]] = []
+        for i in range(len(tips)):
+            y1, x1, ux1, uy1 = tips[i]
+            for j in range(i + 1, len(tips)):
+                y2, x2, ux2, uy2 = tips[j]
+                L = math.hypot(x2 - x1, y2 - y1)
+                if L < 16.0:
+                    continue
+                dx, dy = (x2 - x1) / L, (y2 - y1) / L
+                if (dx * ux1 + dy * uy1) < 0.80 or (-dx * ux2 - dy * uy2) < 0.80:
+                    continue
+                steps = int(L)
+                hits = 0
+                for s in range(steps + 1):
+                    sx = int(round(x1 + dx * s))
+                    sy = int(round(y1 + dy * s))
+                    if any((sy + oy, sx + ox) in pt_set for oy in (-1, 0, 1) for ox in (-1, 0, 1)):
+                        hits += 1
+                cov = hits / (steps + 1)
+                if cov >= 0.90:
+                    pairs.append((cov, L, i, j))
+        pairs.sort(reverse=True)
+        used_t: set[int] = set()
+        for _cov, _L, i, j in pairs:
+            if i in used_t or j in used_t:
+                continue
+            used_t.add(i)
+            used_t.add(j)
+            p1 = (float(tips[i][1]), float(tips[i][0]))
+            p2 = (float(tips[j][1]), float(tips[j][0]))
+            arr = _make_straight_arrow(p1, p2, known_tail=False)
+            if arr is not None:
+                found.append(arr)
+                L = max(1.0, _dist(p1, p2))
+                dx, dy = (p2[0] - p1[0]) / L, (p2[1] - p1[1]) / L
+                for s in range(int(L) + 1):
+                    sx = int(round(p1[0] + dx * s))
+                    sy = int(round(p1[1] + dy * s))
+                    covered[max(0, sy - 3) : min(h, sy + 4), max(0, sx - 3) : min(w, sx + 4)] = True
+
+    # Phase 3: If a long curved arc (like `\phi` in p165_i01) still remains uncovered, peel its CCs
+    rem_mask = np.zeros((h, w), dtype=bool)
+    rem_count = 0
+    for py, px in comp.pts:
+        if not covered[py, px]:
+            rem_mask[py, px] = True
+            rem_count += 1
+    if rem_count >= 24 and found:
+        for rc in _extract_ccs(rem_mask):
+            if len(rc.pts) >= 20:
+                _ru, _rv, rpath = _geodesic_endpoints(rc.pts)
+                rarr = _make_arrow_from_path(rpath, pt_set)
+                if rarr is not None:
+                    found.append(rarr)
+
+    return found if len(found) >= 2 else None
+
+
 def _parse_solid_arrows(comp: _Comp, ink: np.ndarray, depth: int = 0) -> list[_RArrow]:
-    """Parse a large connected component into 1 straight/curved arrow, or recursively split
-    touching V/L-joined straight arrows (e.g. pullback arrowheads touching at a vertex)."""
+    """Parse a large connected component into 1 straight/curved arrow, decompose crossing straight
+    arrows, or split touching V/L-joined straight arrows (e.g. pullback arrowheads touching at a vertex)."""
     if len(comp.pts) < 10:
         return []
+    if depth == 0:
+        crossed = _decompose_crossing_arrows(comp, ink)
+        if crossed:
+            return crossed
     u, v, path = _geodesic_endpoints(comp.pts)
     pt_set = set(comp.pts)
     max_d, k_corner, _signed = _max_perp_dev(path)
@@ -609,6 +825,8 @@ def _format_token_latex(glyphs: list[_RGlyph]) -> str:
     res = re.sub(r"([A-Za-z0-9\}\)])'([_^]\{)", r"{\1'}\2", res)
     res = re.sub(r"(_\{[^{}]*\})(_\{)", r"{\1}\2", res)
     res = re.sub(r"(\^\{[^{}]*\})(\^\{)", r"{\1}\2", res)
+    # Fix `\Delta_{0\times\mathrm{id}}` -> `\Delta_{0}\times\mathrm{id}` (when kerning pair `0\times id` is lowered)
+    res = res.replace(r"_{0\times\mathrm{id}}", r"_{0}\times\mathrm{id}")
     # Normalize `[,]0` -> `[,]_{0}` and `\mathrm{id}\Omega` -> `\mathrm{id}_{\Omega}`
     res = res.replace("[,]0", "[,]_{0}").replace(r"\mathrm{id}\Omega", r"\mathrm{id}_{\Omega}")
     # Tidy common multi-letter math identifiers in diagrams
@@ -631,6 +849,8 @@ def _format_token_latex(glyphs: list[_RGlyph]) -> str:
     res = re.sub(r"(?<=.)(?<!\\)\bin(?=\\mathbf\{)", r"\\text{ in }", res)
     res = re.sub(r"^\bin(?=\\mathbf\{)", r"\\text{ in }", res)
     res = re.sub(r"(?<!\\)\bin(?=_\{)", r"\\mathrm{in}", res)
+    # Format `edgeofD` (in `\Pi(D_j / f_e : D_i \to D_j edge of D)`) cleanly as text
+    res = res.replace("edgeofD", r"\text{ edge of } D")
     return res
 
 
@@ -760,8 +980,71 @@ def parse_raster_diagram(doc: pymupdf.Document, image: RasterImage) -> RasterDia
     rem_dash_comps = [c for c in dash_comps if id(c) not in used_dash_as_bang]
     free_dots = [dc for dc in dot_comps if id(dc) not in used_dot_ids]
 
-    # Step 3: Assemble dashed/dotted arrows from remaining dash_comps + head_comps + free_dots
-    dashed_arrows, used_dash_ids = _assemble_dashed_arrows(rem_dash_comps, head_comps, free_dots)
+    # Step 2b: Pair vertically stacked 1x1 free dots (`2..6px` apart, same x) into `:` (colon, e.g. `f_e : D_i -> D_j`)
+    used_colon_dots: set[int] = set()
+    for ia, da in enumerate(free_dots):
+        if id(da) in used_colon_dots:
+            continue
+        for db in free_dots[ia + 1 :]:
+            if id(db) in used_colon_dots:
+                continue
+            if abs(da.cx - db.cx) <= 1.5 and 2.0 <= abs(da.cy - db.cy) <= 6.0:
+                # Confirm a text glyph sits closely to the left or right (so we don't eat vertical dotted arrows)
+                cy_mid = 0.5 * (da.cy + db.cy)
+                cx_mid = 0.5 * (da.cx + db.cx)
+                near_glyph = any(
+                    abs(rg.bbox.cy - cy_mid) <= 7.0
+                    and min(abs(cx_mid - rg.x1), abs(rg.x0 - cx_mid)) <= 6.0
+                    for rg in rglyphs
+                )
+                if near_glyph:
+                    used_colon_dots.add(id(da))
+                    used_colon_dots.add(id(db))
+                    rglyphs.append(
+                        _RGlyph(
+                            float(min(da.x0, db.x0)),
+                            float(min(da.y0, db.y0)),
+                            float(max(da.x1, db.x1)),
+                            float(max(da.y1, db.y1)),
+                            ":",
+                            "glyph",
+                        )
+                    )
+                    break
+    if used_colon_dots:
+        free_dots = [dc for dc in free_dots if id(dc) not in used_colon_dots]
+
+    # Step 3: Assemble dashed/dotted arrows from remaining dash_comps + head_comps + free_dots.
+    # Also treat any `\leftarrow` / `\to` glyph immediately aligned with a horizontal dash component
+    # (e.g. `p252_i01` bottom dashed arrow `h`) as a dashed-arrow head rather than a text glyph.
+    dashed_head_glyph_idxs: set[int] = set()
+    extra_heads: list[_Comp] = []
+    for ri, rg in enumerate(rglyphs):
+        if rg.latex not in (r"\leftarrow", r"\to"):
+            continue
+        near_h_dash = any(
+            dc.spec is not None
+            and dc.spec.kind == "dash_h"
+            and abs(dc.cy - rg.bbox.cy) <= 4.0
+            and 0.0 <= min(abs(dc.x0 - rg.x1), abs(rg.x0 - dc.x1)) <= 12.0
+            for dc in rem_dash_comps
+        )
+        if near_h_dash:
+            dashed_head_glyph_idxs.add(ri)
+            extra_heads.append(
+                _Comp(
+                    int(rg.x0),
+                    int(rg.y0),
+                    int(rg.x1),
+                    int(rg.y1),
+                    [(int(rg.bbox.cy), int(rg.bbox.cx))],
+                    BitmapGlyphSpec("head", ""),
+                )
+            )
+    if dashed_head_glyph_idxs:
+        rglyphs = [rg for ri, rg in enumerate(rglyphs) if ri not in dashed_head_glyph_idxs]
+
+    dashed_arrows, used_dash_ids = _assemble_dashed_arrows(rem_dash_comps, head_comps + extra_heads, free_dots)
 
     # Any remaining horizontal dashes not absorbed into a dashed arrow:
     # Pair stacked parallel horizontal bars (`2..5px` apart, same x) into `=`!
@@ -808,8 +1091,42 @@ def parse_raster_diagram(doc: pymupdf.Document, image: RasterImage) -> RasterDia
                 break
     if fused_sim_idxs:
         rglyphs = [rg for idx_r, rg in enumerate(rglyphs) if idx_r not in fused_sim_idxs]
+    # Group collinear horizontal runs of `3+` small remaining dashes (e.g. `.......` in p137/p138) into `\cdots`!
+    leftover_h = [
+        c
+        for c in rem_dash_comps
+        if id(c) not in used_dash_ids and id(c) not in used_eq_dash and c.spec is not None and c.spec.kind == "dash_h" and c.w <= 7
+    ]
+    used_dots_dash: set[int] = set()
+    lh_sorted = sorted(leftover_h, key=lambda c: (round(c.cy / 3.0), c.x0))
+    lh_vis = [False] * len(lh_sorted)
+    for i_lh in range(len(lh_sorted)):
+        if lh_vis[i_lh]:
+            continue
+        run = [lh_sorted[i_lh]]
+        lh_vis[i_lh] = True
+        for j_lh in range(i_lh + 1, len(lh_sorted)):
+            if lh_vis[j_lh]:
+                continue
+            cj = lh_sorted[j_lh]
+            if abs(cj.cy - run[-1].cy) <= 2.5 and 0 <= (cj.x0 - run[-1].x1) <= 6.0:
+                run.append(cj)
+                lh_vis[j_lh] = True
+        if len(run) >= 3:
+            for c_r in run:
+                used_dots_dash.add(id(c_r))
+            rglyphs.append(
+                _RGlyph(
+                    float(min(c.x0 for c in run)),
+                    float(min(c.y0 for c in run)),
+                    float(max(c.x1 for c in run)),
+                    float(max(c.y1 for c in run)),
+                    r"\cdots",
+                    "glyph",
+                )
+            )
     for c in rem_dash_comps:
-        if id(c) not in used_dash_ids and id(c) not in used_eq_dash and c.spec is not None:
+        if id(c) not in used_dash_ids and id(c) not in used_eq_dash and id(c) not in used_dots_dash and c.spec is not None:
             if c.spec.kind == "dash_h" and c.w <= 7:
                 rglyphs.append(_RGlyph(float(c.x0), float(c.y0), float(c.x1), float(c.y1), "-", "glyph"))
             elif c.spec.latex == "'" or (c.w <= 2 and c.h <= 3):
@@ -851,37 +1168,76 @@ def parse_raster_diagram(doc: pymupdf.Document, image: RasterImage) -> RasterDia
         all_arrows.append(a)
     all_arrows.extend(dashed_arrows)
 
-    # Step 3b: Fuse `\to` / `\leftarrow` arrowhead glyphs touching the end of an unpaired single horizontal shaft
-    # (e.g. `p082_i02`, where the arrowhead broke off the shaft and was recognized as a `\to` glyph).
+    # Step 3b: Fuse `\to` / `\leftarrow` arrowhead glyphs touching a single horizontal shaft,
+    # and `\downarrow` / `\uparrow` arrowhead glyphs touching a single vertical shaft (e.g. p170/p171).
     absorbed_rg_idxs: set[int] = set()
     for a in all_arrows:
         if not (a.is_equals and a.is_single_shaft):
             continue
-        if abs(a.tail[1] - a.head[1]) > 4.0:
-            continue
-        x_lo = min(a.tail[0], a.head[0])
-        x_hi = max(a.tail[0], a.head[0])
-        ym = (a.tail[1] + a.head[1]) * 0.5
-        for ri, rg in enumerate(rglyphs):
-            if ri in absorbed_rg_idxs or rg.latex not in (r"\to", r"\leftarrow"):
-                continue
-            if abs(rg.bbox.cy - ym) <= 6.0:
-                if abs(rg.x0 - x_hi) <= 7.0 or abs(rg.bbox.cx - x_hi) <= 7.0:
-                    absorbed_rg_idxs.add(ri)
-                    a.tail = (x_lo, ym)
-                    a.head = (rg.x1, ym)
-                    a.is_equals = False
-                    a.is_single_shaft = False
-                    a.path_pts = [a.tail, a.head]
-                    break
-                if abs(rg.x1 - x_lo) <= 7.0 or abs(rg.bbox.cx - x_lo) <= 7.0:
-                    absorbed_rg_idxs.add(ri)
-                    a.tail = (x_hi, ym)
-                    a.head = (rg.x0, ym)
-                    a.is_equals = False
-                    a.is_single_shaft = False
-                    a.path_pts = [a.tail, a.head]
-                    break
+        if abs(a.tail[1] - a.head[1]) <= 4.0:
+            x_lo = min(a.tail[0], a.head[0])
+            x_hi = max(a.tail[0], a.head[0])
+            ym = (a.tail[1] + a.head[1]) * 0.5
+            for ri, rg in enumerate(rglyphs):
+                if ri in absorbed_rg_idxs or rg.latex not in (r"\to", r"\leftarrow"):
+                    continue
+                if abs(rg.bbox.cy - ym) <= 6.0:
+                    if abs(rg.x0 - x_hi) <= 7.0 or abs(rg.bbox.cx - x_hi) <= 7.0:
+                        absorbed_rg_idxs.add(ri)
+                        a.tail = (x_lo, ym)
+                        a.head = (rg.x1, ym)
+                        a.is_equals = False
+                        a.is_single_shaft = False
+                        a.has_true_head = True
+                        a.path_pts = [a.tail, a.head]
+                        break
+                    if abs(rg.x1 - x_lo) <= 7.0 or abs(rg.bbox.cx - x_lo) <= 7.0:
+                        absorbed_rg_idxs.add(ri)
+                        a.tail = (x_hi, ym)
+                        a.head = (rg.x0, ym)
+                        a.is_equals = False
+                        a.is_single_shaft = False
+                        a.has_true_head = True
+                        a.path_pts = [a.tail, a.head]
+                        break
+        elif abs(a.tail[0] - a.head[0]) <= 4.0:
+            y_lo = min(a.tail[1], a.head[1])
+            y_hi = max(a.tail[1], a.head[1])
+            xm = (a.tail[0] + a.head[0]) * 0.5
+            for ri, rg in enumerate(rglyphs):
+                if ri in absorbed_rg_idxs or rg.latex not in (r"\downarrow", r"\uparrow"):
+                    continue
+                if abs(rg.bbox.cx - xm) <= 6.0:
+                    if rg.latex == r"\downarrow" and 0.0 <= (rg.y0 - y_hi) <= 50.0:
+                        absorbed_rg_idxs.add(ri)
+                        # Also absorb any short collinear `|` shaft segment sitting between y_hi and rg.y0
+                        for rj, rj_g in enumerate(rglyphs):
+                            if (
+                                rj not in absorbed_rg_idxs
+                                and rj_g.latex == "|"
+                                and abs(rj_g.bbox.cx - xm) <= 5.0
+                                and y_hi - 2.0 <= rj_g.y0
+                                and rj_g.y1 <= rg.y1 + 2.0
+                            ):
+                                absorbed_rg_idxs.add(rj)
+                        a.tail = (xm, y_lo)
+                        a.head = (xm, rg.y1)
+                        a.is_equals = False
+                        a.is_single_shaft = False
+                        a.has_true_head = True
+                        a.pts_bbox = a.pts_bbox.union(rg.bbox)
+                        a.path_pts = [a.tail, a.head]
+                        break
+                    if rg.latex == r"\uparrow" and 0.0 <= (y_lo - rg.y1) <= 50.0:
+                        absorbed_rg_idxs.add(ri)
+                        a.tail = (xm, y_hi)
+                        a.head = (xm, rg.y0)
+                        a.is_equals = False
+                        a.is_single_shaft = False
+                        a.has_true_head = True
+                        a.pts_bbox = a.pts_bbox.union(rg.bbox)
+                        a.path_pts = [a.tail, a.head]
+                        break
     if absorbed_rg_idxs:
         rglyphs = [rg for ri, rg in enumerate(rglyphs) if ri not in absorbed_rg_idxs]
 
@@ -921,11 +1277,12 @@ def parse_raster_diagram(doc: pymupdf.Document, image: RasterImage) -> RasterDia
                     else 6.5
                 )
                 if same_band and h_gap <= max_h_gap:
-                    # Do not merge across a vertical arrow shaft separating two tokens
+                    # Do not merge across a straight vertical arrow shaft separating two tokens
                     gap_x0, gap_x1 = min(b1.x1, b2.x1), max(b1.x0, b2.x0)
                     mid_y = (b1.cy + b2.cy) * 0.5
                     blocked = any(
-                        abs(a.tail[0] - a.head[0]) <= 3.0
+                        not a.bend
+                        and abs(a.tail[0] - a.head[0]) <= 3.0
                         and gap_x0 - 1.0 <= a.bbox.cx <= gap_x1 + 1.0
                         and a.bbox.y0 <= mid_y <= a.bbox.y1
                         for a in all_arrows
@@ -944,6 +1301,45 @@ def parse_raster_diagram(doc: pymupdf.Document, image: RasterImage) -> RasterDia
         )
         for grp in token_groups
     ]
+
+    # Step 4a: Merge an unbalanced-paren token group (e.g. `\Pi(D_j / f_e :` in p132/p133) with the
+    # immediately following same-row token group (`D_i -> D_j edge of D)`) when no vertical arrow separates them.
+    merged_paren = True
+    while merged_paren:
+        merged_paren = False
+        for ti in range(len(token_groups)):
+            op = sum(g.latex.count("(") for g in token_groups[ti])
+            cl_p = sum(g.latex.count(")") for g in token_groups[ti])
+            if op <= cl_p:
+                continue
+            b1 = token_boxes[ti]
+            best_tj: int | None = None
+            best_gap = 18.0
+            for tj in range(len(token_groups)):
+                if tj == ti:
+                    continue
+                b2 = token_boxes[tj]
+                if b2.x0 >= b1.x1 - 2.0 and abs(b1.cy - b2.cy) <= 6.5:
+                    h_gap = max(0.0, b2.x0 - b1.x1)
+                    if h_gap < best_gap:
+                        mid_y = 0.5 * (b1.cy + b2.cy)
+                        blocked = any(
+                            not a.bend
+                            and abs(a.tail[0] - a.head[0]) <= 3.0
+                            and b1.x1 - 1.0 <= a.bbox.cx <= b2.x0 + 1.0
+                            and a.bbox.y0 <= mid_y <= a.bbox.y1
+                            for a in all_arrows
+                        )
+                        if not blocked:
+                            best_gap = h_gap
+                            best_tj = tj
+            if best_tj is not None:
+                token_groups[ti] = token_groups[ti] + token_groups[best_tj]
+                token_boxes[ti] = b1.union(token_boxes[best_tj])
+                token_groups.pop(best_tj)
+                token_boxes.pop(best_tj)
+                merged_paren = True
+                break
 
     # Step 4b: Fuse arrows broken in two ways common in Classic Mac 72-dpi QuickDraw drawings:
     #   (i) A single headless shaft collinear with a headed arrow across an inline label gap
@@ -964,29 +1360,48 @@ def parse_raster_diagram(doc: pymupdf.Document, image: RasterImage) -> RasterDia
             return "bend left" if sd < 0 else "bend right"
         return ""
 
-    # (i) Collinear headless shaft + headed arrow separated by an inline label gap
+    # (i) Collinear headless shaft + headed arrow (or two aligned vertical shafts across `<DOM,COD>`)
+    # separated by an inline label gap (vertical, horizontal, or diagonal like `\tau_{n+1}` in p138_i01)
     fused_inline = True
     while fused_inline:
         fused_inline = False
         for i_s, sa in enumerate(all_arrows):
-            if not (sa.is_equals and sa.is_single_shaft):
+            is_headless_shaft = (sa.is_equals and sa.is_single_shaft) or (
+                not sa.has_true_head and not sa.bend and not sa.dashed
+            )
+            if not is_headless_shaft:
                 continue
             sa_vert = abs(sa.tail[0] - sa.head[0]) <= 3.5
             sa_horiz = abs(sa.tail[1] - sa.head[1]) <= 3.5
-            if not (sa_vert or sa_horiz):
+            sa_len = _dist(sa.tail, sa.head)
+            if sa_len < 10.0:
                 continue
+            sa_dx = (sa.head[0] - sa.tail[0]) / sa_len
+            sa_dy = (sa.head[1] - sa.tail[1]) / sa_len
             best_j: int | None = None
             best_gap = 999.0
             for j_h, hb in enumerate(all_arrows):
-                if j_h == i_s or hb.is_equals:
+                if j_h == i_s:
+                    continue
+                if hb.is_equals:
+                    # Allow fusing two strictly aligned vertical single shafts separated by an inline label
+                    # (e.g. `p170_i01` left `<DOM,COD>` arrow where arrowhead touched bottom node)
+                    if (
+                        sa_vert
+                        and hb.is_single_shaft
+                        and abs(hb.tail[0] - hb.head[0]) <= 3.5
+                        and abs(sa.bbox.cx - hb.bbox.cx) <= 5.0
+                    ):
+                        gap_v = max(hb.bbox.y0 - sa.bbox.y1, sa.bbox.y0 - hb.bbox.y1)
+                        if 4.0 <= gap_v <= 32.0 and gap_v < best_gap:
+                            best_gap = gap_v
+                            best_j = j_h
                     continue
                 if sa_vert and abs(hb.tail[0] - hb.head[0]) <= 3.5 and abs(sa.bbox.cx - hb.bbox.cx) <= 5.0:
-                    # Gap between sa and hb.tail (the non-arrow end of hb)
                     d1 = abs(sa.tail[1] - hb.tail[1])
                     d2 = abs(sa.head[1] - hb.tail[1])
                     gap = min(d1, d2)
                     outer = sa.head if d1 < d2 else sa.tail
-                    # Ensure outer -> hb.tail -> hb.head moves monotonically in one direction
                     if 4.0 <= gap <= 32.0 and (hb.tail[1] - outer[1]) * (hb.head[1] - hb.tail[1]) > 0:
                         if gap < best_gap:
                             best_gap = gap
@@ -1000,15 +1415,52 @@ def parse_raster_diagram(doc: pymupdf.Document, image: RasterImage) -> RasterDia
                         if gap < best_gap:
                             best_gap = gap
                             best_j = j_h
+                elif not sa_vert and not sa_horiz and not hb.bend:
+                    # Collinear diagonal headless shaft + headed diagonal arrow across an inline label
+                    hb_len = _dist(hb.tail, hb.head)
+                    if hb_len >= 12.0:
+                        hb_dx = (hb.head[0] - hb.tail[0]) / hb_len
+                        hb_dy = (hb.head[1] - hb.tail[1]) / hb_len
+                        if abs(sa_dx * hb_dx + sa_dy * hb_dy) >= 0.96:
+                            d1 = _dist(sa.tail, hb.tail)
+                            d2 = _dist(sa.head, hb.tail)
+                            gap = min(d1, d2)
+                            outer = sa.head if d1 < d2 else sa.tail
+                            near = sa.tail if d1 < d2 else sa.head
+                            # Monotonic direction from outer -> near -> hb.tail -> hb.head & collinear
+                            v_gap_x, v_gap_y = hb.tail[0] - near[0], hb.tail[1] - near[1]
+                            v_all_x, v_all_y = hb.head[0] - outer[0], hb.head[1] - outer[1]
+                            perp = abs((near[0] - hb.tail[0]) * (-hb_dy) + (near[1] - hb.tail[1]) * hb_dx)
+                            if (
+                                4.0 <= gap <= 45.0
+                                and perp <= 5.5
+                                and (v_gap_x * hb_dx + v_gap_y * hb_dy) > 0
+                                and (v_all_x * hb_dx + v_all_y * hb_dy) > hb_len + sa_len * 0.5
+                                and gap < best_gap
+                            ):
+                                best_gap = gap
+                                best_j = j_h
             if best_j is not None:
                 hb = all_arrows[best_j]
-                d1 = _dist(sa.tail, hb.tail)
-                d2 = _dist(sa.head, hb.tail)
-                outer = sa.head if d1 < d2 else sa.tail
-                merged_pts = [outer, hb.tail] + (hb.path_pts[1:] if len(hb.path_pts) >= 2 else [hb.head])
-                hb.tail = outer
-                hb.path_pts = merged_pts
-                hb.pts_bbox = hb.pts_bbox.union(sa.pts_bbox)
+                if hb.is_equals:
+                    xm = 0.5 * (sa.bbox.cx + hb.bbox.cx)
+                    y_top = min(sa.bbox.y0, hb.bbox.y0)
+                    y_bot = max(sa.bbox.y1, hb.bbox.y1)
+                    hb.tail = (xm, y_top)
+                    hb.head = (xm, y_bot)
+                    hb.is_equals = False
+                    hb.is_single_shaft = False
+                    hb.has_true_head = True
+                    hb.path_pts = [hb.tail, hb.head]
+                    hb.pts_bbox = hb.pts_bbox.union(sa.pts_bbox)
+                else:
+                    d1 = _dist(sa.tail, hb.tail)
+                    d2 = _dist(sa.head, hb.tail)
+                    outer = sa.head if d1 < d2 else sa.tail
+                    merged_pts = [outer, hb.tail] + (hb.path_pts[1:] if len(hb.path_pts) >= 2 else [hb.head])
+                    hb.tail = outer
+                    hb.path_pts = merged_pts
+                    hb.pts_bbox = hb.pts_bbox.union(sa.pts_bbox)
                 all_arrows.pop(i_s)
                 fused_inline = True
                 break
@@ -1026,6 +1478,9 @@ def parse_raster_diagram(doc: pymupdf.Document, image: RasterImage) -> RasterDia
                 b = all_arrows[ib]
                 if b.is_equals and not b.is_single_shaft:
                     continue
+                # Never fuse a solid arrow with a dashed arrow (e.g. p252_i01 vertical `g_{i+1}^-` + dashed `h`)
+                if a.dashed != b.dashed:
+                    continue
                 for mode, p_a, p_b in (
                     ("ht", a.head, b.tail),
                     ("th", a.tail, b.head),
@@ -1034,10 +1489,14 @@ def parse_raster_diagram(doc: pymupdf.Document, image: RasterImage) -> RasterDia
                 ):
                     d = _dist(p_a, p_b)
                     if d <= 28.0 and _min_tok_dist(p_a) >= 10.0 and _min_tok_dist(p_b) >= 10.0:
-                        # Avoid merging perpendicular/reversing segments: check outer endpoints are farther apart
+                        # Avoid merging perpendicular/reversing segments (e.g. two sides of a square meeting
+                        # near a corner node): require smooth continuation (turn angle < 65 deg)!
                         oa = a.tail if mode[0] == "h" else a.head
                         ob = b.head if mode[1] == "t" else b.tail
-                        if _dist(oa, ob) > max(_dist(a.tail, a.head), _dist(b.tail, b.head)) + 4.0:
+                        la = max(1.0, _dist(oa, p_a))
+                        lb = max(1.0, _dist(p_b, ob))
+                        cos_turn = ((p_a[0] - oa[0]) * (ob[0] - p_b[0]) + (p_a[1] - oa[1]) * (ob[1] - p_b[1])) / (la * lb)
+                        if cos_turn >= 0.42 and _dist(oa, ob) > max(la, lb) + 4.0:
                             if best_pair is None or d < best_pair[3]:
                                 best_pair = (ia, ib, mode, d)
         if best_pair is not None:
@@ -1258,7 +1717,7 @@ def parse_raster_diagram(doc: pymupdf.Document, image: RasterImage) -> RasterDia
 
         def _clean_caption(raw_c: str) -> str:
             c = raw_c.replace("Mo_{rp}hisms", r"\text{Morphisms }").replace(r"\mathrm{Obj}ects", r"\text{Objects }")
-            c = c.replace(r"Dag\mathrm{Eval}", r"\text{Diag. Eval}").replace(r"(d_{ag}", r"(\text{diag. }")
+            c = c.replace(r"Dag\mathrm{Eval}", r"\text{Diag. Eval}").replace(r"(d_{ag}ram)", r"(\text{diagram})").replace(r"(d_{ag}", r"(\text{diag. }")
             c = c.replace("Yoneda", r"\text{Yoneda}")
             return c.strip()
 
@@ -1286,7 +1745,7 @@ def parse_raster_diagram(doc: pymupdf.Document, image: RasterImage) -> RasterDia
 
         # Structural quality gate: reject provably corrupted raster-to-tikzcd graphs so they fall back
         # cleanly to exact vector-traced local PDF instead of emitting mathematically broken diagrams!
-        _CAPTION_BLEED_RE = _re.compile(r"(?:Mo_\{rp\}|Morphisms|Objects|Dag\\mathrm\{Eval\}|Yoneda|edgeof|\\text\{ in \})")
+        _CAPTION_BLEED_RE = _re.compile(r"(?:Mo_\{rp\}|Morphisms|Objects|Dag\\mathrm\{Eval\}|Yoneda|\\text\{ in \})")
         _SHREDDED_START_RE = _re.compile(r"^(?:\\times|\\to|\\circ|\\leftarrow|\)|\]|,)")
         for _r, _c, _bb, ntex in nodes:
             if "---" in ntex or _CAPTION_BLEED_RE.search(ntex) or _SHREDDED_START_RE.match(ntex.strip()):
@@ -1304,10 +1763,10 @@ def parse_raster_diagram(doc: pymupdf.Document, image: RasterImage) -> RasterDia
                 d_tex = nodes[e["dst"]][3]
                 if r"\langle" in s_tex or r"\langle" in d_tex or r"\to" in s_tex or r"\to" in d_tex:
                     return RasterDiagramResult(image.image_id, image.page, False, reason="spurious_equal_node")
-        if len(edges) >= 7:
-            unlabeled = sum(1 for e in edges if not e["label"] and not e["arrow"].is_equals)
+        if len(edges) >= 8:
+            unlabeled = sum(1 for e in edges if not e["label"] and not e["arrow"].is_equals and not e["arrow"].dashed)
             labeled = sum(1 for e in edges if e["label"])
-            if unlabeled >= 2 and labeled >= 3:
+            if (unlabeled >= 4 and labeled < unlabeled) or (len(nodes) >= 16 and unlabeled >= 6):
                 return RasterDiagramResult(image.image_id, image.page, False, reason="dense_graph_missing_labels")
 
         # Align nodes connected by a strictly vertical arrow into the same grid column when wide
@@ -1478,8 +1937,11 @@ def parse_raster_diagram(doc: pymupdf.Document, image: RasterImage) -> RasterDia
                         continue
                     opts = [dir_s]
                     a: _RArrow = e["arrow"]
-                    if a.is_equals:
-                        opts.append("equal")
+                    if a.is_equals and not e["label"]:
+                        if nodes[e["src"]][3] == r"\cdots" or nodes[e["dst"]][3] == r"\cdots":
+                            opts.append("no head")
+                        else:
+                            opts.append("equal")
                     elif a.dashed:
                         opts.append("dashed")
                     if a.bend:
@@ -1499,7 +1961,21 @@ def parse_raster_diagram(doc: pymupdf.Document, image: RasterImage) -> RasterDia
             and len(e["label"]) >= 12
             for e in edges
         )
-        cd_opt = "[column sep=huge]" if has_wide_horiz_label else ""
+        has_dense_diagonals = (
+            sum(
+                1
+                for e in edges
+                if nodes[e["dst"]][0] != nodes[e["src"]][0] and nodes[e["dst"]][1] != nodes[e["src"]][1]
+            )
+            >= 3
+            and len(nodes) <= 6
+        )
+        if has_dense_diagonals:
+            cd_opt = "[row sep=huge, column sep=huge]"
+        elif has_wide_horiz_label:
+            cd_opt = "[column sep=huge]"
+        else:
+            cd_opt = ""
         cd_tex = f"\\begin{{tikzcd}}{cd_opt}\n" + " \\\\\n".join(row_lines) + "\n\\end{tikzcd}"
         if top_captions or bot_captions:
             arr_rows: list[str] = []

@@ -299,4 +299,8 @@ MAC_BITMAP_FONT: dict[str, BitmapGlyphSpec] = {
     "0840e6508886": BitmapGlyphSpec("glyph", r"0\times c"),           # W16: 0\times c
     "cda0502e700e": BitmapGlyphSpec("glyph", r"x_{0}\times\mathrm{id}"),  # W17: x_0\times id
     "48b912039375": BitmapGlyphSpec("glyph", r"\times\Omega)"),       # W18: \times \Omega )
+    "ff7861adbcd9": BitmapGlyphSpec("glyph", "ram"),                  # W19: ram (in diagram)
+    "d1022178405f": BitmapGlyphSpec("glyph", r"X\times X"),           # W20: X\times X
+    "84ec08f3b163": BitmapGlyphSpec("glyph", r"X\times X\times X"),   # W21: X\times X\times X
+    "aebd46e55173": BitmapGlyphSpec("glyph", r"0\times\mathrm{id}"),   # W22: 0\times id (in \Delta_0\times id)
 }
