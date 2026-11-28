@@ -269,3 +269,31 @@ def test_parenthetical_math_remark_not_glued_to_variable() -> None:
     out = serialize_mixed_segments(segs)
     assert "$b$ $(a<b)$" in out or "$b$ ($a<b$)" in out
     assert "$b(a<b)$" not in out
+
+    # Also test parenthetical bold notation remark without a relation, e.g. `of b (Ret) is`
+    gs2 = []
+    cx = 58.0
+    for idx, ch in enumerate("of b (C) is"):
+        w = 5.5 if ch != " " else 3.2
+        is_b = ch in ("b", "C")
+        gs2.append(
+            Glyph(
+                glyph_id=f"p001_rb{idx}",
+                page=1,
+                char=ch,
+                codepoint=ord(ch),
+                font="Times-Bold" if is_b else "Times-Roman",
+                size=12.0,
+                flags=16 if is_b else 0,
+                bbox=BBox(cx, 90.0, cx + w, 102.0),
+                origin_x=cx,
+                baseline_y=100.0,
+                color=0,
+                render_order=idx,
+            )
+        )
+        cx += w
+    ln2 = build_visual_lines(gs2, page=1, profile=profile)[0]
+    segs2, _ = parse_mixed_line(ln2, profile)
+    out2 = serialize_mixed_segments(segs2)
+    assert r"\mathbf{b}(\mathbf{C})" not in out2

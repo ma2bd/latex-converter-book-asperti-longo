@@ -1065,9 +1065,13 @@ def parse_mixed_line(
 
     # Bridge space runs between two math atoms into the same math span (if gap isn't a huge tab gap),
     # EXCEPT when a non-operator math expression is followed by a space and a parenthetical math remark
-    # like `of b (a<b)` or `g∘h=id (h'∘g'=id)` (which should stay `$b$ $(a<b)$`, not `$b(a<b)$`!).
-    _BRIDGE_ALLOW_PAREN_PREV = set("=<>+-:,;([{" + "\u2192\u21d2\u2208\u2286\u2282\u2245\u2261\u2264\u2265\u2260\u00d7\u2297\u2295\u222a\u2229\u02da\u00b0\u2200\u2203\u22a2!\u00ac\u039b\u03bb")
+    # like `of b (a<b)`, `of b (Ret_b)`, `P (P^op)`, or `g∘h=id (h'∘g'=id)`.
+    _BRIDGE_ALLOW_PAREN_PREV = set(
+        "=<>+-:,;([{"
+        + "\u2192\u21d2\u2191\u2193\u2208\u2286\u2282\u2245\u2261\u2264\u2265\u2260\u00d7\u2297\u2295\u222a\u2229\u02da\u00b0\u2200\u2203\u22a2!\u00ac\u039b\u03bb"
+    )
     _PAREN_REL_CHARS = set("=<>:" + "\u2192\u21d2\u2208\u2286\u2282\u2245\u2261\u2264\u2265\u2260")
+    _AFTER_PAREN_MATH_OPS = set("=<>+-:," + "\u2192\u21d2\u2208\u2286\u2282\u2245\u2261\u2264\u2265\u2260\u00d7\u2297\u2295\u222a\u2229\u02da\u00b0")
     idx = 0
     while idx < len(atoms):
         if atoms[idx].kind == "space":
@@ -1080,9 +1084,13 @@ def parse_mixed_line(
                     if atoms[j_sp].text == "(":
                         prev_a = atoms[idx - 1]
                         prev_last = prev_a.glyphs[-1].char if prev_a.glyphs else (prev_a.text[-1] if prev_a.text else "")
-                        if prev_last not in _BRIDGE_ALLOW_PAREN_PREV:
-                            # Check if the parenthesized group contains a relation (`a<b`, `F: c->d`, `=P_c`, `a≅b`)
-                            # or is a standalone parenthetical notation remark at end of clause
+                        # Check if a quantifier (\forall / \exists) precedes within the current math span
+                        in_quant = any(
+                            any(gg.char in ("\u2200", "\u2203") for gg in atoms[q].glyphs)
+                            for q in range(max(0, idx - 8), idx)
+                            if is_math[q]
+                        )
+                        if prev_last not in _BRIDGE_ALLOW_PAREN_PREV and not in_quant:
                             depth_p = 0
                             has_rel = False
                             close_p: int | None = None
@@ -1097,8 +1105,19 @@ def parse_mixed_line(
                                 if depth_p <= 0 and k >= j_sp:
                                     close_p = k
                                     break
-                            if close_p is not None and has_rel:
-                                block_paren_bridge = True
+                            if close_p is not None:
+                                # Check what immediately follows the closing `)`
+                                after_idx = close_p + 1
+                                while after_idx < len(atoms) and atoms[after_idx].kind == "space":
+                                    after_idx += 1
+                                after_is_math_op = False
+                                if after_idx < len(atoms) and is_math[after_idx]:
+                                    aft_a = atoms[after_idx]
+                                    aft_first = aft_a.glyphs[0].char if aft_a.glyphs else (aft_a.text[0] if aft_a.text else "")
+                                    if aft_first in _AFTER_PAREN_MATH_OPS:
+                                        after_is_math_op = True
+                                if has_rel or not after_is_math_op:
+                                    block_paren_bridge = True
                     if not block_paren_bridge:
                         for k in range(idx, j_sp):
                             is_math[k] = True
