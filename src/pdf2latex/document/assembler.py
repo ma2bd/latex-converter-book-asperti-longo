@@ -295,6 +295,12 @@ def _render_blocks_to_latex(
                 out.append("")
             else:
                 chapter.theorem_count += 1
+                nxt_blk = merged_blocks[bi + 1] if bi + 1 < len(merged_blocks) else None
+                keep_open_for_list = (
+                    nxt_blk is not None
+                    and nxt_blk.kind in ("list_item", "display_math")
+                    and (not blk.latex or env_key in ("exercises", "examples", "remarks"))
+                )
                 if idiomatic and env_key in (
                     "example", "examples", "exercise", "exercises",
                     "remark", "remarks", "notation", "conventions", "note",
@@ -303,14 +309,20 @@ def _render_blocks_to_latex(
                     out.append(f"\\begin{{{star_env}}}")
                     if blk.latex:
                         out.append(blk.latex)
-                    out.append(f"\\end{{{star_env}}}")
-                    out.append("")
+                    if keep_open_for_list:
+                        open_env = star_env
+                    else:
+                        out.append(f"\\end{{{star_env}}}")
+                        out.append("")
                 else:
                     out.append(f"\\begin{{bookunnumbered}}{{{title}}}")
                     if blk.latex:
                         out.append(blk.latex)
-                    out.append(r"\end{bookunnumbered}")
-                    out.append("")
+                    if keep_open_for_list:
+                        open_env = "bookunnumbered"
+                    else:
+                        out.append(r"\end{bookunnumbered}")
+                        out.append("")
             continue
 
         if blk.kind == "list_item":
@@ -457,6 +469,8 @@ def _render_blocks_to_latex(
         if blk.kind == "paragraph":
             close_list()
             if open_env in ("bookformal", "definition", "proposition", "lemma", "theorem", "corollary") and not blk.is_italic_body:
+                close_env()
+            elif open_env is not None and (open_env.endswith("*") or open_env == "bookunnumbered"):
                 close_env()
             out.append(blk.latex)
             out.append("")

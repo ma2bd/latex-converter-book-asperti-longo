@@ -97,7 +97,7 @@ MAC_BITMAP_FONT: dict[str, BitmapGlyphSpec] = {
     "cd443914b6dd": BitmapGlyphSpec("glyph", r"\mathbf{C}", True),    # 61: bold C (7x8)
     "a9ed30cf48ac": BitmapGlyphSpec("dash_d", "'"),                   # 62: 2x2 diagonal dash / prime
     "834099f307fb": BitmapGlyphSpec("glyph", "U"),                    # 63: U
-    "9bf8a6ed5403": BitmapGlyphSpec("glyph", r"\psi"),                # 64: \psi
+    "9bf8a6ed5403": BitmapGlyphSpec("glyph", r"\varphi"),             # 64: \varphi (QuickDraw Symbol 72dpi)
     "6b3dcd9abbd6": BitmapGlyphSpec("glyph", "u"),                    # 65: u
     "cb9805ab2716": BitmapGlyphSpec("glyph", "A("),                   # 66: A( touching
     "01ff55f49fbe": BitmapGlyphSpec("glyph", "m"),                    # 67: m
@@ -113,7 +113,7 @@ MAC_BITMAP_FONT: dict[str, BitmapGlyphSpec] = {
     "8c3270112244": BitmapGlyphSpec("glyph", "I"),                    # 77: I
     "c894c049418e": BitmapGlyphSpec("glyph", r"\times_{0}"),          # 78: \times_0 touching
     "35c38c67c401": BitmapGlyphSpec("glyph", "q"),                    # 79: q
-    "515e28777272": BitmapGlyphSpec("glyph", r"\Psi"),                # 80: \Psi
+    "515e28777272": BitmapGlyphSpec("glyph", r"\psi"),                # 80: \psi (QuickDraw Symbol 72dpi)
     "b550cb38219e": BitmapGlyphSpec("glyph", r"\Delta"),              # 81: \Delta
     "bb28d87b70db": BitmapGlyphSpec("one_or_i", "1"),                 # 82: 1 / i stem (3x7)
     "d56b440e0c1e": BitmapGlyphSpec("glyph", r"a\times "),            # 83: a\times touching
@@ -181,13 +181,13 @@ MAC_BITMAP_FONT: dict[str, BitmapGlyphSpec] = {
     "2cba8c8952e6": BitmapGlyphSpec("glyph", "ts"),                   # 144: ts (Objects)
     "3a841749b961": BitmapGlyphSpec("glyph", "rp"),                   # 145: rp (Morphisms)
     "321b3385542c": BitmapGlyphSpec("glyph", "ms"),                   # 146: ms (Morphisms)
-    "a9fa2e31e86b": BitmapGlyphSpec("glyph", "a"),                    # 147: a (4x6)
+    "a9fa2e31e86b": BitmapGlyphSpec("glyph", "2"),                    # 147: small superscript 2 (4x6, e.g. T^2)
     "28b6d7f7c0ed": BitmapGlyphSpec("glyph", "T"),                    # 148: small T
     "2faa4bacc15c": BitmapGlyphSpec("glyph", r"\Rightarrow"),         # 149: \Rightarrow
     # --- 150..199 ---
     "d6bcc5fe9ec4": BitmapGlyphSpec("glyph", r"\exists"),             # 150: \exists
     "f86402270165": BitmapGlyphSpec("glyph", r"\#"),                  # 151: #
-    "5bc5e2490f58": BitmapGlyphSpec("glyph", r"^{\ast}"),             # 152: 2x2 raised dot/star
+    "5bc5e2490f58": BitmapGlyphSpec("glyph", r"^{\circ}"),            # 152: 2x2 raised lifting circle (a^\circ)
     "853b8c5afa7c": BitmapGlyphSpec("glyph", r"\mathbf{t}", True),    # 153: bold t
     "550e67e91dc3": BitmapGlyphSpec("glyph", "F"),                    # 154: F (6x8)
     "52b26eb3dbe0": BitmapGlyphSpec("j_stem", "j"),                   # 155: j stem (2x9)

@@ -126,15 +126,18 @@ def build_visual_lines(
     def strip_y(s: list[Glyph]) -> float:
         return round(statistics.median(g.baseline_y for g in s), 2)
 
-    _MAIN_ANCHOR_STRONG = frozenset("=→⇒≅≡≤≥∀∃⊢λΣΠ")
-    _MAIN_ANCHOR_MED = frozenset("∈⊆⊂∪∩⊗⊕;:+-<>")
+    _MAIN_ANCHOR_STRONG = frozenset("=")
+    _MAIN_ANCHOR_REL = frozenset("⇒≅≡≤≥∀∃⊢λΣΠ")
+    _MAIN_ANCHOR_MED = frozenset("→∈⊆⊂∪∩⊗⊕;:+-<>()[]")
 
     def _glyph_anchor_weight(g: Glyph) -> float:
         w = 2.0 if g.size >= 11.5 else 1.0
         if g.char in _MAIN_ANCHOR_STRONG:
-            w += 10.0
+            w += 25.0
+        elif g.char in _MAIN_ANCHOR_REL:
+            w += 12.0
         elif g.char in _MAIN_ANCHOR_MED:
-            w += 4.0
+            w += 3.5
         return w
 
     def _pick_anchor_bin(cl_glyphs: list[Glyph], fallback_y: float) -> float:
@@ -155,7 +158,7 @@ def build_visual_lines(
             by, gs = item
             w = sum(_glyph_anchor_weight(g) for g in gs)
             if leftmost_bin is not None and by == leftmost_bin:
-                w += 6.0
+                w += 12.0
             return (w, len(gs), -abs(by - fallback_y))
 
         best_gs = max(bins.items(), key=bin_score)[1]

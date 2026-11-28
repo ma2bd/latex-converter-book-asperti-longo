@@ -461,10 +461,13 @@ def _format_token_latex(glyphs: list[_RGlyph]) -> str:
     i = 0
     while i < len(gs):
         g = gs[i]
-        # Resolve comma vs prime contextually using y-position relative to anchor_y1
+        # Resolve comma vs prime contextually using y-position relative to anchor_y1 (or preceding subscript's y1)
         tok = g.latex
         if g.kind == "comma_or_prime":
-            tok = "'" if (anchor_y1 - g.y1) >= 2.5 else ","
+            ref_y1 = anchor_y1
+            if i > 0 and (gs[i - 1].y1 - anchor_y1) >= 2.0:
+                ref_y1 = gs[i - 1].y1
+            tok = "'" if (ref_y1 - g.y1) >= 2.2 else ","
             role = "main"
         elif tok in _TALL_DELIMS or tok in (r"\circ", r"\times", r"\otimes", r"\to", r"\Rightarrow", r"\Leftrightarrow", "+", "="):
             role = "main"
@@ -517,11 +520,14 @@ def _format_token_latex(glyphs: list[_RGlyph]) -> str:
     import re
 
     _x_prod_re = re.compile(
-        r"((?:\\(?:id|Delta|Pi|Sigma|eta|tau|sigma|rho|varphi|gamma|alpha|beta|fst|snd)|(?<![\\A-Za-z])[A-Za-z]|[0-9]|\}|\)))\s*x(?=(?:_\{[^}]+\})?[A-Za-z0-9\(\{\\])"
+        r"((?:\\(?:id|Delta|Pi|Sigma|eta|tau|sigma|rho|varphi|gamma|alpha|beta|fst|snd)|(?<![\\A-Za-z])[A-Za-z]|[0-9]|\}|\)|'))\s*x(?=(?:_\{[^}]+\})?[A-Za-z0-9\(\{\\])"
     )
     for _ in range(3):
         res = _x_prod_re.sub(r"\1\\times ", res)
     res = res.replace(r"\times _{", r"\times_{")
+    # Clean double-wrapped lifting superscript `a^{^{\circ}}` -> `a^{\circ}` and trailing unary `a\circ` -> `a^{\circ}`
+    res = res.replace(r"^{^{\circ}}", r"^{\circ}")
+    res = re.sub(r"([a-zA-Z])\\circ(?=$|[\],)\s])", r"\1^{\\circ}", res)
     # Fix double-scripts like `a'^{b}` or `a_{b}_{c}`
     res = re.sub(r"([A-Za-z0-9\}\)])'([_^]\{)", r"{\1'}\2", res)
     res = re.sub(r"(_\{[^{}]*\})(_\{)", r"{\1}\2", res)
@@ -543,9 +549,9 @@ def _format_token_latex(glyphs: list[_RGlyph]) -> str:
     ):
         res = res.replace(raw_w, tex_w)
     # Wrap standalone `in` before bold category (`in\mathbf{C}`) cleanly with math spacing
-    res = re.sub(r"(?<=.)\bin(?=\\mathbf\{)", r"\\text{ in }", res)
+    res = re.sub(r"(?<=.)(?<!\\)\bin(?=\\mathbf\{)", r"\\text{ in }", res)
     res = re.sub(r"^\bin(?=\\mathbf\{)", r"\\text{ in }", res)
-    res = re.sub(r"\bin(?=_\{)", r"\\mathrm{in}", res)
+    res = re.sub(r"(?<!\\)\bin(?=_\{)", r"\\mathrm{in}", res)
     return res
 
 
@@ -832,7 +838,36 @@ def parse_raster_diagram(doc: pymupdf.Document, image: RasterImage) -> RasterDia
                     a_vis[nb] = True
                     st.append(nb)
         clusters.append(cl)
-    clusters.sort(key=lambda c: (min(a.bbox.y0 for a in c), min(a.bbox.x0 for a in c)))
+    # Sort diagram panels in 2D reading order: group panels that overlap vertically (side-by-side panels
+    # like premise => conclusion) into the same row, then sort rows top-to-bottom and panels left-to-right!
+    def _cl_bbox(c: list[_RArrow]) -> BBox:
+        return BBox(
+            min(a.bbox.x0 for a in c),
+            min(a.bbox.y0 for a in c),
+            max(a.bbox.x1 for a in c),
+            max(a.bbox.y1 for a in c),
+        )
+
+    panel_rows: list[list[tuple[BBox, list[_RArrow]]]] = []
+    for cl in sorted(clusters, key=lambda c: min(a.bbox.y0 for a in c)):
+        cbb = _cl_bbox(cl)
+        placed = False
+        for row in panel_rows:
+            r_y0 = min(b.y0 for b, _ in row)
+            r_y1 = max(b.y1 for b, _ in row)
+            ov = min(r_y1, cbb.y1) - max(r_y0, cbb.y0)
+            min_h = max(1.0, min(r_y1 - r_y0, cbb.height))
+            if ov >= 0.25 * min_h or abs(((r_y0 + r_y1) * 0.5) - cbb.cy) <= 45.0:
+                row.append((cbb, cl))
+                placed = True
+                break
+        if not placed:
+            panel_rows.append([(cbb, cl)])
+    clusters = [
+        cl
+        for row in sorted(panel_rows, key=lambda r: min(b.y0 for b, _ in r))
+        for _b, cl in sorted(row, key=lambda item: item[0].x0)
+    ]
 
     # Assign each token group to its closest arrow cluster
     cl_toks: list[list[int]] = [[] for _ in clusters]
@@ -928,10 +963,39 @@ def parse_raster_diagram(doc: pymupdf.Document, image: RasterImage) -> RasterDia
             )
             lbl = _format_token_latex(token_groups[ti])
             best_e["label"] = (best_e["label"] + " " + lbl).strip() if best_e["label"] else lbl
+            best_e["label_count"] = best_e.get("label_count", 0) + 1
             a = best_e["arrow"]
             vx, vy = a.head[0] - a.tail[0], a.head[1] - a.tail[1]
             wx, wy = bb.cx - a.tail[0], bb.cy - a.tail[1]
             best_e["swap"] = (vx * wy - vy * wx) > 0
+
+        # Structural quality gate: reject provably corrupted raster-to-tikzcd graphs so they fall back
+        # cleanly to exact vector-traced local PDF instead of emitting mathematically broken diagrams!
+        import re as _re
+
+        _CAPTION_BLEED_RE = _re.compile(r"(?:Mo_\{rp\}|Morphisms|Objects|Dag\\mathrm\{Eval\}|Yoneda|edgeof|\\text\{ in \})")
+        _SHREDDED_START_RE = _re.compile(r"^(?:\\times|\\to|\\circ|\\leftarrow|\)|\]|,)")
+        for _r, _c, _bb, ntex in nodes:
+            if "---" in ntex or _CAPTION_BLEED_RE.search(ntex) or _SHREDDED_START_RE.match(ntex.strip()):
+                return RasterDiagramResult(image.image_id, image.page, False, reason=f"corrupted_node:{ntex[:24]}")
+            if ntex.count("(") != ntex.count(")") or ntex.count("[") != ntex.count("]"):
+                return RasterDiagramResult(image.image_id, image.page, False, reason=f"unbalanced_node:{ntex[:24]}")
+        for e in edges:
+            elbl = e["label"]
+            if "---" in elbl or _CAPTION_BLEED_RE.search(elbl):
+                return RasterDiagramResult(image.image_id, image.page, False, reason=f"corrupted_edge_label:{elbl[:24]}")
+            if e.get("label_count", 0) >= 3:
+                return RasterDiagramResult(image.image_id, image.page, False, reason="merged_edge_labels>=3")
+            if e["arrow"].is_equals:
+                s_tex = nodes[e["src"]][3]
+                d_tex = nodes[e["dst"]][3]
+                if r"\langle" in s_tex or r"\langle" in d_tex or r"\to" in s_tex or r"\to" in d_tex:
+                    return RasterDiagramResult(image.image_id, image.page, False, reason="spurious_equal_node")
+        if len(edges) >= 7:
+            unlabeled = sum(1 for e in edges if not e["label"] and not e["arrow"].is_equals)
+            labeled = sum(1 for e in edges if e["label"])
+            if unlabeled >= 2 and labeled >= 3:
+                return RasterDiagramResult(image.image_id, image.page, False, reason="dense_graph_missing_labels")
 
         # Serialize cluster to tikz-cd
         # First detect canonical globular 2-cell natural-transformation patterns:

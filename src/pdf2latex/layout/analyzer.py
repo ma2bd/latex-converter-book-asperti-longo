@@ -33,19 +33,40 @@ _CHAPTER_RE = re.compile(r"^Chapter\s+(\d+)\s*$")
 _SUBSECTION_RE = re.compile(r"^(\d+\.\d+\.\d+)(?:\.?\s+|\.(?=[A-Z]))(.+)$")
 _SECTION_RE = re.compile(r"^(\d+\.\d+)\.?\s+(.+)$")
 _NUMBERED_THEOREM_RE = re.compile(
-    r"^(\d+\.\d+(?:\.\d+){1,2})\.?\s+(Definition|Proposition|Lemma|Theorem|Corollary|Remark|Remarks|Example|Examples|Exercise|Exercises|Fact|Observation)\.?\s*(.*)$"
+    r"^(\d+\.(?:A\.\d+|\d+(?:\.\d+){1,2}))\.?\s+(Definition|Proposition|Lemma|Theorem|Corollary|Remarks|Remark|Examples|Example|Exercises|Exercise|Fact|Observation)\.?\s*(.*)$"
 )
 _NAMED_THEOREM_RE = re.compile(
     r"^(\d+\.\d+\.\d+)\.?\s+((?:[A-Z][a-z]+\s+){1,2})(Lemma|Theorem|Proposition|Corollary|Definition)(?:\s*(\([A-Z]+\)))?\.?\s*(.*)$"
 )
 _UNNUMBERED_ENV_RE = re.compile(
-    r"^(Definition|Proposition|Lemma|Theorem|Corollary|Remark|Remarks|Example|Examples|Exercise|Exercises|Conventions|Notation|References|Note)\b[.:]?\s*(.*)$"
+    r"^(Definition|Proposition|Lemma|Theorem|Corollary|Remarks|Remark|Examples|Example|Exercises|Exercise|Conventions|Notation|References|Note)\b[.:]?\s*(.*)$"
 )
 _PROOF_RE = re.compile(r"^Proof[.:]*\s*(.*)$")
 _LIST_ITEM_RE = re.compile(
     r"^([-–•]|\d{1,2}[.)]|i{1,3}v?[a-d]?[.)]|[a-d][.)]|\(\d{1,2}\)|\((?:i{1,3}v?[a-d]?|[a-d])\))\s+(.+)$"
 )
 _UNDERSCORE_RUN_RE = re.compile(r"_{4,}")
+
+
+def _is_valid_list_item(line: VisualLine, prev_line: VisualLine | None = None) -> re.Match[str] | None:
+    """Match a genuine list item, rejecting wrapped sentence-ending single-letter math variables
+    (e.g. `c. Then there exists...` after `universal from F to`) and parenthetical dash remarks
+    (e.g. `- irrelevant -`)."""
+    txt = line.stripped_text
+    m = _LIST_ITEM_RE.match(txt)
+    if not m:
+        return None
+    marker = m.group(1)
+    # Reject parenthetical dash remark `- ... -` (not a bullet list item)
+    if marker == "-" and " -" in txt[2:]:
+        return None
+    # Reject wrapped sentence-ending single-letter math variable `a.`/`b.`/`c.`/`d.` at left body margin
+    # when the preceding line ended mid-sentence (no `.?!:;`)
+    if re.match(r"^[a-d]\.$", marker) and line.x0 < 66.0 and prev_line is not None:
+        ptxt = prev_line.stripped_text
+        if ptxt and ptxt[-1] not in ".?!:;":
+            return None
+    return m
 
 
 @dataclass
@@ -302,6 +323,29 @@ def _split_premises_by_gap(items: list[LineGlyph], gap_thr: float = 14.0) -> lis
     return groups
 
 
+def _reanchor_label_glyphs(glyphs: list[LineGlyph], shift_thr: float = 2.0) -> list[LineGlyph]:
+    """Re-anchor inference-rule label glyphs to their own median baseline so rule names
+    vertically centered on underscore bars (`dy = +3`) do not get wrapped in `{}_{(...)}`."""
+    non_sp = [it.glyph.baseline_y for it in glyphs if it.glyph.char.strip()]
+    if not non_sp:
+        return glyphs
+    non_sp.sort()
+    med_y = non_sp[len(non_sp) // 2]
+    out: list[LineGlyph] = []
+    for it in glyphs:
+        dy = round(it.glyph.baseline_y - med_y, 2)
+        if it.glyph.codepoint in (0x02DA, 0x00B0):
+            role = ScriptRole.MAIN
+        elif dy > shift_thr:
+            role = ScriptRole.SUB
+        elif dy < -shift_thr:
+            role = ScriptRole.SUP
+        else:
+            role = ScriptRole.MAIN
+        out.append(LineGlyph(glyph=it.glyph, role=role, dy_from_baseline=dy))
+    return out
+
+
 def _extract_inference_rules(
     lines: list[VisualLine],
     vector_rule_bars: list[RuleBar],
@@ -338,12 +382,28 @@ def _extract_inference_rules(
 
     for bar_y, entries in bar_rows:
         entries.sort(key=lambda e: e[0].x0)
-        # Find nearest visual line directly above bar_y (within 26pt) and directly below (within 28pt).
-        # Crucially, allow above_idx to be the conclusion line of an upper inference rule!
+        # Find nearest visual line directly above bar_y (within 28pt) and directly below (within 32pt)
+        # whose non-whitespace glyphs horizontally overlap at least one bar in `entries`!
+        # This prevents off-to-the-side rule-label lines like `(weakening)` or `(\to, l)` from being
+        # mistaken for the conclusion line!
         above_idx: int | None = None
         below_idx: int | None = None
         best_above_d = 999.0
         best_below_d = 999.0
+
+        def _overlaps_any_bar(ln: VisualLine) -> bool:
+            # Require at least 2 non-space glyphs (or all non-space glyphs if 1-char line) inside
+            # the actual bar span `[bb.x0 - 2, bb.x1 + 2]` so off-side rule labels like `(\to, r)`
+            # whose closing `)` grazes `bb.x0 - 8` are never mistaken for the conclusion!
+            non_sp = [it for it in ln.items if it.glyph.char.strip()]
+            if not non_sp:
+                return False
+            hits = sum(
+                1
+                for it in non_sp
+                if any(bb.x0 - 2.0 <= it.glyph.bbox.cx <= bb.x1 + 2.0 for bb, _gs, _li in entries)
+            )
+            return hits >= min(2, len(non_sp))
 
         bar_line_idxs = {e[2] for e in entries if e[2] is not None}
         for idx, ln in enumerate(lines):
@@ -351,12 +411,12 @@ def _extract_inference_rules(
                 continue
             dy = bar_y - ln.baseline_y
             if 4.0 <= dy <= 28.0 and dy < best_above_d:
-                if idx not in consumed_line_idxs or idx in conc_line_to_upper:
+                if (idx not in consumed_line_idxs or idx in conc_line_to_upper) and _overlaps_any_bar(ln):
                     best_above_d = dy
                     above_idx = idx
             dy_below = ln.baseline_y - bar_y
-            if 5.0 <= dy_below <= 28.0 and dy_below < best_below_d:
-                if idx not in consumed_line_idxs:
+            if 4.5 <= dy_below <= 32.0 and dy_below < best_below_d:
+                if idx not in consumed_line_idxs and _overlaps_any_bar(ln):
                     best_below_d = dy_below
                     below_idx = idx
 
@@ -365,23 +425,40 @@ def _extract_inference_rules(
 
         above_line = lines[above_idx]
         below_line = lines[below_idx]
+        # Find any standalone off-side label line sitting vertically between bar_y-5 and bar_y+12
+        # (e.g. Ch 8 `(weakening)`, `(\to, l)` or Ch 4 `(exc, r) where ...`) that does not overlap any bar
+        extra_label_idxs: list[int] = []
+        for idx, ln in enumerate(lines):
+            if idx in bar_line_idxs or idx in (above_idx, below_idx) or idx in consumed_line_idxs:
+                continue
+            if -5.0 <= (ln.baseline_y - bar_y) <= 12.0 and not _overlaps_any_bar(ln):
+                extra_label_idxs.append(idx)
+
         bar_bounds: list[tuple[float, float]] = []
         for bi, (bb, _gs, _lidx) in enumerate(entries):
-            left_lim = (entries[bi - 1][0].x1 + 12.0) if bi > 0 else 0.0
-            right_lim = (bb.x1 + 12.0) if bi + 1 < len(entries) else 600.0
+            left_lim = (entries[bi - 1][0].x1 + 10.0) if bi > 0 else 0.0
+            right_lim = (entries[bi + 1][0].x0 - 10.0) if bi + 1 < len(entries) else 600.0
             bar_bounds.append((left_lim, right_lim))
 
         bar_line = lines[next(iter(bar_line_idxs))] if bar_line_idxs else None
         parsed_rules: list[InferenceRuleNode] = []
         parsed_rule_boxes: list[BBox] = []
+        leading_axioms: list[tuple[float, MathNode]] = []
         absorbed_upper_blocks: set[int] = set()
         row_bb = entries[0][0]
         upper_entries = conc_line_to_upper.get(above_idx, [])
 
+        # Horizontal pad around bar for premise/conclusion capture: tight enough (`16pt`) on multi-bar
+        # or nested proof trees to prevent left-premise bleed, wider (`55pt` right / `24pt` left) on
+        # top-level single-bar rules (like `(cut)` on p. 89) whose premise overhangs the bar!
+        is_top_single = len(entries) == 1 and not upper_entries
+        horiz_pad_lo = 24.0 if is_top_single else 16.0
+        horiz_pad_hi = 55.0 if is_top_single else 16.0
+
         for bi, ((bb, bar_glyphs, _lidx), (x_left, x_right)) in enumerate(zip(entries, bar_bounds)):
             row_bb = row_bb.union(bb)
-            span_lo = max(x_left, bb.x0 - 45.0)
-            span_hi = min(x_right, bb.x1 + 45.0)
+            span_lo = max(x_left, bb.x0 - horiz_pad_lo)
+            span_hi = min(x_right, bb.x1 + horiz_pad_hi)
 
             conc_items = [
                 it for it in below_line.items if span_lo <= it.glyph.bbox.cx <= span_hi
@@ -403,30 +480,74 @@ def _extract_inference_rules(
             side_str: str | None = None
             name_glyphs: list[LineGlyph] = []
             side_glyphs: list[LineGlyph] = []
+            # Collect label glyphs from the bar line itself AND any off-side label lines
+            label_sources: list[VisualLine] = []
             if bar_line is not None:
-                for it in bar_line.items:
+                label_sources.append(bar_line)
+            for lidx in extra_label_idxs:
+                label_sources.append(lines[lidx])
+            for src_ln in label_sources:
+                for it in src_ln.items:
                     if it.glyph in bar_glyphs:
                         continue
                     cx = it.glyph.bbox.cx
-                    if x_left <= cx < bb.x0 - 3.0:
+                    if x_left <= cx < bb.x0 - 2.0:
                         name_glyphs.append(it)
-                    elif bb.x1 + 3.0 < cx <= x_right:
+                    elif bb.x1 + 2.0 < cx <= x_right:
+                        # For multi-bar rows, only assign right-side glyphs if no next bar claims them as its name
+                        if bi + 1 < len(entries) and cx >= entries[bi + 1][0].x0 - 95.0:
+                            continue
                         side_glyphs.append(it)
+
+            # Split `name_glyphs` on large horizontal gaps (>= 24pt) so an independent axiom on the same line
+            # (e.g. `(1, r) |- 1    (1, l) _____`) is emitted cleanly alongside rather than swallowed as a rule name!
             if name_glyphs:
+                name_groups = _split_premises_by_gap(name_glyphs, gap_thr=24.0)
+                if len(name_groups) >= 2:
+                    # Check if the rightmost group is the rule name `(1, l)` and earlier group(s) contain `|-`
+                    earlier = [it for grp in name_groups[:-1] for it in grp]
+                    earlier_txt = "".join(it.glyph.char for it in earlier)
+                    if "|" in earlier_txt or "\u22a2" in earlier_txt or "\u22a5" in earlier_txt:
+                        ax_reanchored = _reanchor_label_glyphs(earlier)
+                        ax_node = parse_display_math_line(
+                            VisualLine(above_line.page, bar_y, bb, ax_reanchored), profile
+                        )
+                        leading_axioms.append((earlier[0].glyph.bbox.x0, ax_node))
+                        name_glyphs = name_groups[-1]
+                name_txt_raw = "".join(it.glyph.char for it in name_glyphs).strip()
+                if name_txt_raw.lower() == "and":
+                    for it in name_glyphs:
+                        it.glyph.mark(Disposition.EXCLUDED, "inference_conjunction_and")
+                    name_glyphs = []
+            if side_glyphs:
+                side_groups = _split_premises_by_gap(side_glyphs, gap_thr=24.0)
+                if len(side_groups) >= 2:
+                    all_side_txt = "".join(it.glyph.char for it in side_glyphs)
+                    if "|" in all_side_txt or "\u22a5" in all_side_txt:
+                        ax_reanchored = _reanchor_label_glyphs(side_glyphs)
+                        ax_node = parse_display_math_line(
+                            VisualLine(above_line.page, bar_y, bb, ax_reanchored), profile
+                        )
+                        leading_axioms.append((side_glyphs[0].glyph.bbox.x0, ax_node))
+                        side_glyphs = []
+
+            if name_glyphs:
+                name_reanchored = _reanchor_label_glyphs(name_glyphs)
                 name_node = parse_display_math_line(
-                    VisualLine(above_line.page, bar_y, bb, name_glyphs), profile
+                    VisualLine(above_line.page, bar_y, bb, name_reanchored), profile
                 )
                 name_str = serialize_math_node(name_node).strip()
             if side_glyphs:
+                side_reanchored = _reanchor_label_glyphs(side_glyphs)
                 s_segs, _ = parse_mixed_line(
-                    VisualLine(above_line.page, bar_y, bb, side_glyphs), profile
+                    VisualLine(above_line.page, bar_y, bb, side_reanchored), profile
                 )
                 side_str = serialize_mixed_segments(s_segs).strip()
 
             for g in bar_glyphs:
                 g.mark(Disposition.COMBINED, "inference_rule_bar")
 
-            prem_slices = _split_premises_by_gap(prem_items, gap_thr=12.0)
+            prem_slices = _split_premises_by_gap(prem_items, gap_thr=9.5)
             for it in prem_items + conc_items:
                 if not it.glyph.char.strip():
                     it.glyph.mark(Disposition.EXCLUDED, "inference_whitespace")
@@ -459,7 +580,8 @@ def _extract_inference_rules(
             consumed_line_idxs.add(above_idx)
             consumed_line_idxs.add(below_idx)
             consumed_line_idxs.update(bar_line_idxs)
-            for cidx in (above_idx, below_idx, *bar_line_idxs):
+            consumed_line_idxs.update(extra_label_idxs)
+            for cidx in (above_idx, below_idx, *bar_line_idxs, *extra_label_idxs):
                 for it in lines[cidx].items:
                     if it.glyph.disposition == Disposition.PENDING:
                         if not it.glyph.char.strip():
@@ -468,7 +590,13 @@ def _extract_inference_rules(
                             it.glyph.mark(Disposition.EMITTED, "inference_row_extra")
 
             row_bb = row_bb.union(above_line.bbox).union(below_line.bbox)
-            latex_rules = r" \qquad ".join(serialize_math_node(r) for r in parsed_rules)
+            all_row_items: list[tuple[float, str]] = [
+                (r_bb.x0, serialize_math_node(r)) for r_bb, r in zip(parsed_rule_boxes, parsed_rules)
+            ]
+            for ax_x, ax_nd in leading_axioms:
+                all_row_items.append((ax_x, serialize_math_node(ax_nd)))
+            all_row_items.sort(key=lambda t: t[0])
+            latex_rules = r" \qquad ".join(s for _x, s in all_row_items if s)
             new_blk = LayoutBlock(
                 kind="inference_rule",
                 page=above_line.page,
@@ -1121,7 +1249,8 @@ def analyze_page_layout(
             continue
 
         # List item (`- ...`, `1. ...`, `i. ...`, `ii. ...`)
-        m_list = _LIST_ITEM_RE.match(txt)
+        prev_ln_for_list = lines[i - 1] if (i > 0 and (i - 1) not in consumed_line_idxs) else None
+        m_list = _is_valid_list_item(ln, prev_ln_for_list)
         if m_list:
             marker = m_list.group(1)
             prefix_len = len(txt) - len(m_list.group(2))
@@ -1416,7 +1545,7 @@ def _collect_paragraph_lines(
             break
         if (_NUMBERED_THEOREM_RE.match(ntxt) or _NAMED_THEOREM_RE.match(ntxt) or _PROOF_RE.match(ntxt) or _UNNUMBERED_ENV_RE.match(ntxt)) and nxt.items and nxt.items[0].glyph.is_bold:
             break
-        if stop_on_list and _LIST_ITEM_RE.match(ntxt):
+        if stop_on_list and _is_valid_list_item(nxt, group[-1]):
             break
         if _is_display_math_line(nxt):
             break

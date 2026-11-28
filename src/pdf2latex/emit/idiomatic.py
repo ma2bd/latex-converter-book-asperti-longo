@@ -187,9 +187,11 @@ def _idiomatic_math_expr(expr: str) -> str:
 
     # 1. `\mathbf{CxC}` -> `\cat{C}\times\cat{C}`, and `\mathbf{C}` / `\mathbf{Set}` -> `\cat{C}` / `\cat{Set}`
     s = re.sub(r"\\mathbf\{([CD])x([CD])\}", lambda m: f"\\cat{{{m.group(1)}}}\\times\\cat{{{m.group(2)}}}", expr)
+    s = re.sub(r"\\mathbf\{x([CD])\}", lambda m: f"\\times\\cat{{{m.group(1)}}}", s)
     s = re.sub(r"\\mathbf\{([A-Za-z]+)\}", repl_cat, s)
     s = re.sub(r"\\cat\{([A-Z])\}x\\cat\{([A-Z])\}", lambda m: f"\\cat{{{m.group(1)}}}\\times\\cat{{{m.group(2)}}}", s)
-    s = re.sub(r"(?<![A-Za-z\\])([0XYU])x([ZYXU])(?![A-Za-z])", r"\1\\times \2", s)
+    s = re.sub(r"(?<![A-Za-z\\])([0tXYU])x([0ZYXU])(?![A-Za-z])", r"\1\\times \2", s)
+    s = re.sub(r"\)x([A-Z0])(?![A-Za-z])", r")\\times \1", s)
 
     # 2. `\mathrm{id}` -> `\id`, `\mathrm{dom}` -> `\dom`, etc.
     def repl_op(m: re.Match[str]) -> str:
@@ -215,8 +217,20 @@ def _idiomatic_math_expr(expr: str) -> str:
     # 4b. Unary prefix `\setminus g(n)` (source Word 5.1 `\g(n)` shorthand for inverse/negated map) -> `\bar{g}(n)`
     s = re.sub(r"(?:^|(?<=[=,(\s]))\\setminus\s*([a-z])(?=\()", r"\\bar{\1}", s)
 
-    # 4c. Semantic satisfaction `|=` -> `\models` (e.g., `TS_A |= M = N`)
-    s = re.sub(r"(?<!\\)\|=\s*", lambda _: r"\models ", s)
+    # 4c. Semantic satisfaction `|=` -> `\models` ONLY when the `|` does NOT close an earlier unmatched `|`
+    # (so `|a| =`, `|X\times Y| =`, `|!X| =`, `|\lambda| =` stay `| =`, while `TS_A |= M = N` -> `\models `)
+    def _repl_models(m: re.Match[str]) -> str:
+        prefix = s[: m.start()]
+        # Count unescaped `|` characters before this `|=`
+        bar_cnt = len(re.findall(r"(?<!\\)\|", prefix))
+        if bar_cnt % 2 == 1:
+            return "| = "
+        return r"\models "
+
+    s = re.sub(r"(?<!\\)\|=\s*", _repl_models, s)
+
+    # 4d. Ensure separation before inline justification `\text{by ...}` / `\text{as ...}` in display equations
+    s = re.sub(r"(?<!\\qquad )(?<!\\quad )(?<=[^\s{])\\text\{\s*(by|as|since|where)\b", r" \\qquad \\text{\1", s)
 
     # 5. Set comprehensions `\{ x / P(x) \}` and `\{ x | P(x) \}` -> `\{ x \mid P(x) \}`
     s = _rewrite_set_comprehensions(s)
@@ -267,22 +281,30 @@ def _promote_defined_terms(line: str) -> str:
 
 
 def _find_top_level_relation(line: str) -> int | None:
-    """Return index of the first top-level (brace-depth 0) alignment relation in `line`, or None."""
+    """Return index of the first top-level (brace-depth 0) alignment relation in `line`, or None.
+    Prefers `=`, `:=`, `\\cong`, `\\equiv`, `\\le`, `\\ge` over `\\Rightarrow` / `\\iff` when both occur."""
+    primary_tokens = (":=", "=", r"\cong", r"\equiv", r"\le", r"\ge")
+    secondary_tokens = (r"\Rightarrow", r"\iff")
+    first_secondary: int | None = None
     depth = 0
     i = 0
     n = len(line)
-    tokens = (":=", "=", r"\cong", r"\equiv", r"\le", r"\ge", r"\Rightarrow", r"\iff")
     while i < n:
         ch = line[i]
         if ch == "\\" and i + 1 < n:
-            # Check command tokens at depth 0
             if depth == 0:
-                for tok in tokens:
+                for tok in primary_tokens:
                     if tok.startswith("\\") and line.startswith(tok, i):
                         end = i + len(tok)
                         if end == n or not line[end].isalpha():
                             return i
-            # Skip over escaped char or command name
+                if first_secondary is None:
+                    for tok in secondary_tokens:
+                        if line.startswith(tok, i):
+                            end = i + len(tok)
+                            if end == n or not line[end].isalpha():
+                                first_secondary = i
+                                break
             j = i + 1
             if line[j].isalpha():
                 while j < n and line[j].isalpha():
@@ -301,7 +323,7 @@ def _find_top_level_relation(line: str) -> int | None:
             if ch == "=" and (i == 0 or line[i - 1] not in ("<", ">", "!", ":")):
                 return i
         i += 1
-    return None
+    return first_secondary
 
 
 def _visible_math_len(s: str) -> int:
@@ -321,9 +343,29 @@ def _is_justification_line(ln: str) -> bool:
 
 def _convert_gather_to_align(block_lines: list[str]) -> list[str]:
     """Convert a multi-line `gather*` derivation into a clean `align*` only when alignment improves readability."""
-    inner = block_lines[1:-1]
-    if len(inner) < 2 or any("&" in ln for ln in inner):
+    raw_inner = block_lines[1:-1]
+    if len(raw_inner) < 2 or any("&" in ln for ln in raw_inner):
         return block_lines
+
+    # Drop degenerate standalone `=` rows (when source PDF placed `=` on its own line or repeated `=` across lines)
+    inner: list[str] = []
+    for ln in raw_inner:
+        stripped = ln.rstrip("\\ ").strip()
+        if stripped == "=":
+            continue
+        inner.append(ln)
+    if len(inner) < 2:
+        if len(inner) == 1:
+            return [r"\[", inner[0].rstrip("\\ ").strip(), r"\]"]
+        return block_lines
+    # Also strip redundant trailing `=` on line k when line k+1 starts directly with `=`
+    for k in range(len(inner) - 1):
+        cur_no_brk = re.sub(r"\s*\\\\\s*$", "", inner[k]).rstrip()
+        nxt_st = inner[k + 1].lstrip()
+        if cur_no_brk.endswith("=") and nxt_st.startswith("="):
+            trimmed = cur_no_brk[:-1].rstrip()
+            if trimmed:
+                inner[k] = trimmed + (r" \\" if inner[k].rstrip().endswith(r"\\") else "")
 
     positions: list[int | None] = []
     for ln in inner:
@@ -388,6 +430,7 @@ def idiomatic_transform_lines(lines: list[str]) -> list[str]:
     in_definition = False
     in_display_math = False
     in_tikzcd = False
+    in_tabular = False
     i = 0
     n = len(lines)
 
@@ -412,6 +455,16 @@ def idiomatic_transform_lines(lines: list[str]) -> list[str]:
             continue
         if ln.startswith(r"\end{definition}"):
             in_definition = False
+            out.append(ln)
+            i += 1
+            continue
+        if ln.strip().startswith(r"\begin{tabular}"):
+            in_tabular = True
+            out.append(ln)
+            i += 1
+            continue
+        if ln.strip() == r"\end{tabular}":
+            in_tabular = False
             out.append(ln)
             i += 1
             continue
@@ -476,6 +529,18 @@ def idiomatic_transform_lines(lines: list[str]) -> list[str]:
             i += 1
             continue
 
+        # Merge wrapped morphism typings like `$\tau_{a}$: $F(a)\to G(a)$` -> `$\tau_{a} \colon F(a)\to G(a)$`
+        ln = re.sub(
+            r"\$([^$\n]{1,40})\$\s*:\s*\$([^$\n]*\\to\b[^$\n]*)\$",
+            lambda m: f"${m.group(1)} \\colon {m.group(2)}$",
+            ln,
+        )
+        # Merge `$\cat{C}^{\mathbf{op}}$ \textbf{xC}$\to\cat{Set}$` -> `$\cat{C}^{\mathbf{op}}\times\cat{C}\to\cat{Set}$`
+        ln = re.sub(
+            r"\$([^$\n]+)\$\s*\\textbf\{x([CD])\}\$([^$\n]+)\$",
+            lambda m: f"${m.group(1)}\\times\\cat{{{m.group(2)}}}{m.group(3)}$",
+            ln,
+        )
         # Mixed prose + inline math lines: split on `$...$` so prose transforms never touch math spans
         segs = re.split(r"(\$[^$\n]+\$)", ln)
         new_segs: list[str] = []
@@ -487,7 +552,7 @@ def idiomatic_transform_lines(lines: list[str]) -> list[str]:
                 p = re.sub(r"\\textbf\{([CD])x([CD])\}", lambda m: f"$\\cat{{{m.group(1)}}}\\times\\cat{{{m.group(2)}}}$", seg)
                 p = re.sub(r"\b([CD])x([CD])\b", lambda m: f"$\\cat{{{m.group(1)}}}\\times\\cat{{{m.group(2)}}}$", p)
                 p = re.sub(r"\b([UX])x\1\b", lambda m: f"${m.group(1)}\\times {m.group(1)}$", p)
-                p = _promote_defined_terms(p) if in_definition else p
+                p = _promote_defined_terms(p) if (in_definition and not in_tabular) else p
                 p = re.sub(r"\\textbf\{\[\s*\]\}", lambda _: r"$[\,]$", p)
                 p = re.sub(r"\bi\.e\.", r"\\ie{}", p)
                 p = re.sub(r"\be\.g\.", r"\\eg{}", p)

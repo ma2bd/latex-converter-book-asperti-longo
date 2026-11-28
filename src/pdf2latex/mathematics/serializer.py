@@ -50,10 +50,11 @@ def serialize_math_node(node: MathNode) -> str:
         base_s = serialize_math_node(node.base)
         if not base_s:
             base_s = "{}"
-        # Avoid double-script TeX errors (`a^b^c`, `a_b'_c`, `a_{b}_{c}`)
+        # Avoid double-script TeX errors (`a^b^c`, `a'^c`, `a_{b}_{c}`);
+        # note `f'_{i}` is valid TeX without braces, whereas `f'^{2}` needs `{f'}^{2}`!
         needs_wrap = (
             isinstance(node.base, ScriptNode)
-            or base_s.endswith("'")
+            or (base_s.endswith("'") and node.sup is not None)
             or bool(re.search(r"[_^](\{[^{}]*\}|[A-Za-z0-9])$", base_s))
         )
         if needs_wrap:
@@ -111,17 +112,36 @@ def serialize_math_node(node: MathNode) -> str:
 
 
 def _normalize_angle_pairs(s: str) -> str:
-    """Convert pairing angle brackets `<expr1, expr2>` (including `<,>`) to `\\langle ... \\rangle` conservatively."""
+    """Convert pairing angle brackets `<expr1, expr2>` (including nested pairs and `<,>`) to `\\langle ... \\rangle` conservatively."""
     def repl(m: re.Match[str]) -> str:
         inner = m.group(1)
-        if "," in inner and "<" not in inner and ">" not in inner and len(inner) <= 60:
+        if "," in inner and "<" not in inner and ">" not in inner and len(inner) <= 180:
+            # Guard against inequalities like `a < b, c > d` (top-level relational operators outside parens/brackets)
+            depth = 0
+            has_top_rel = False
+            for idx, ch in enumerate(inner):
+                if ch in "([{":
+                    depth += 1
+                elif ch in ")]}":
+                    depth = max(0, depth - 1)
+                elif depth == 0 and ch == "=" and (idx == 0 or inner[idx - 1] not in (":", "!")):
+                    has_top_rel = True
+                    break
+            if has_top_rel:
+                return m.group(0)
             inner_s = inner.strip()
             if inner_s == ",":
                 return r"\langle,\rangle "
             return r"\langle " + inner_s + r"\rangle "
         return m.group(0)
 
-    return re.sub(r"<([^<>]{1,60})>", repl, s)
+    out = s
+    for _ in range(4):
+        nxt = re.sub(r"<([^<>]{1,180})>", repl, out)
+        if nxt == out:
+            break
+        out = nxt
+    return out
 
 
 def serialize_mixed_segments(

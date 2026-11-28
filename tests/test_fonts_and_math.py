@@ -349,3 +349,88 @@ def test_unshifted_degree_symbol_becomes_lifting_superscript() -> None:
     ln = build_visual_lines(gs, page=1, profile=profile)[0]
     segs, _ = parse_mixed_line(ln, profile)
     assert serialize_mixed_segments(segs) == r"$a^{\circ}$"
+
+
+def test_models_parity_and_nested_scripts_and_turnstiles() -> None:
+    from pdf2latex.emit.idiomatic import idiomatic_transform_lines
+    from pdf2latex.geometry import build_visual_lines
+    from pdf2latex.mathematics import (
+        parse_display_math_line,
+        parse_mixed_line,
+        serialize_math_node,
+        serialize_mixed_segments,
+    )
+    from pdf2latex.profile import load_profile
+
+    profile = load_profile()
+
+    # 1. `|a| =` must NOT become `|a\models`, while `TS_A |= M = N` MUST become `\models`
+    lines = [
+        r"$|X\times Y|= \{a\}$ and $|!X| = \{a\}$ and $\mathbf{TS}_{\mathbf{A}} |= M = N$",
+        r"\begin{definition}",
+        r"\begin{tabular}{ll}",
+        r"\textbf{BEFORE} & \textbf{AFTER} \\",
+        r"\end{tabular}",
+        r"\end{definition}",
+    ]
+    out = "\n".join(idiomatic_transform_lines(lines))
+    assert r"|X\times Y| = \{a\}" in out
+    assert r"|\mathord{!}X| = \{a\}" in out
+    assert r"\mathbf{TS}_{\mathbf{A}} \models M = N" in out
+    assert r"\defined{BEFORE}" not in out
+
+    # 2. Nested script recovery: `[M]_{\Delta\cup\{x^\tau\}}` and `c_0^{c_0}`
+    def mg(ch: str, x: float, y: float, idx: int, font: str = "Times-Roman") -> Glyph:
+        return Glyph(f"p1_ns{idx}", 1, ch, ord(ch), font, 12.0, 0, BBox(x, y - 10, x + 5.5, y + 2), x, y, 0, idx)
+
+    gs_nested = [
+        mg("[", 100.0, 100.0, 1),
+        mg("M", 106.0, 100.0, 2),
+        mg("]", 114.0, 100.0, 3),
+        mg("\u2206", 120.0, 103.0, 4, "Symbol"),
+        mg("\u222a", 126.0, 103.0, 5, "Symbol"),
+        mg("{", 132.0, 103.0, 6),
+        mg("x", 138.0, 103.0, 7),
+        mg("\u03c4", 144.0, 100.0, 8, "Symbol"),
+        mg("}", 150.0, 103.0, 9),
+    ]
+    ln_nested = build_visual_lines(gs_nested, page=1, profile=profile)[0]
+    tex_nested = serialize_math_node(parse_display_math_line(ln_nested, profile))
+    assert tex_nested == r"[M]_{\Delta\cup\{x^{\tau}\}}"
+
+    gs_c0 = [
+        mg("c", 100.0, 100.0, 1),
+        mg("0", 106.0, 103.0, 2),
+        mg("c", 112.0, 97.0, 3),
+        mg("0", 118.0, 100.0, 4),
+    ]
+    ln_c0 = build_visual_lines(gs_c0, page=1, profile=profile)[0]
+    tex_c0 = serialize_math_node(parse_display_math_line(ln_c0, profile))
+    assert tex_c0 == r"c_{0}^{c_{0}}"
+
+    # 3. Reversed PUA turnstile `\uf8fa\uf8e7` and `|\uf8e7` and `|__` -> `\vdash`
+    gs_ts = [
+        mg("A", 100.0, 100.0, 1),
+        mg("\uf8fa", 108.0, 100.0, 2, "Symbol"),
+        mg("\uf8e7", 113.0, 100.0, 3, "Symbol"),
+        mg("B", 122.0, 100.0, 4),
+    ]
+    ln_ts = build_visual_lines(gs_ts, page=1, profile=profile)[0]
+    tex_ts = serialize_math_node(parse_display_math_line(ln_ts, profile))
+    assert tex_ts == r"A\vdash B"
+
+    # 4. Indefinite article `a` before `\lambda`-term and possessive `CCC's` stay prose
+    gs_art = []
+    cx = 58.0
+    for idx, (ch, font) in enumerate(
+        [(c, "Times-Roman") for c in "is a "]
+        + [("\u03bb", "Symbol")]
+        + [(c, "Times-Roman") for c in "-term in CCC's"]
+    ):
+        w = 5.5 if ch != " " else 3.2
+        gs_art.append(Glyph(f"p1_a{idx}", 1, ch, ord(ch), font, 12.0, 0, BBox(cx, 90, cx + w, 102), cx, 100.0, 0, idx))
+        cx += w
+    ln_art = build_visual_lines(gs_art, page=1, profile=profile)[0]
+    segs_art, _ = parse_mixed_line(ln_art, profile)
+    out_art = serialize_mixed_segments(segs_art)
+    assert r"is a $\lambda$-term in CCC's" in out_art

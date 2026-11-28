@@ -59,8 +59,19 @@ def _detect_vector_oplus(page_ir: PageIR) -> list[Glyph]:
                 b.role = "vector_oplus"
                 used_bars.add(b.path_id)
             bb = cpath.bbox
-            # Determine baseline relative to nearby glyphs on same line
-            baseline_y = round(bb.y1 + 1.0, 2)
+            # Determine baseline relative to nearby glyphs on same line so superscript \oplus stays on the equation's VisualLine
+            nearby_g = [
+                g for g in page_ir.glyphs
+                if g.char.strip()
+                and abs(g.baseline_y - bb.y1) <= 12.0
+                and abs(g.bbox.cx - bb.cx) <= 25.0
+            ]
+            if nearby_g:
+                # Use the nearest base glyph's baseline minus 3pt if circle sits above its midpoint (superscript S^\oplus)
+                nearest = min(nearby_g, key=lambda g: abs(g.bbox.cx - bb.cx))
+                baseline_y = round(nearest.baseline_y - 3.0, 2) if (nearest.baseline_y - bb.y1) >= 2.5 else round(nearest.baseline_y, 2)
+            else:
+                baseline_y = round(bb.y1 + 1.0, 2)
             synthetic.append(
                 Glyph(
                     glyph_id=f"p{page_ir.page:03d}_voplus{idx:03d}",
@@ -195,8 +206,50 @@ def classify_page_primitives(
                 and (g.bbox.x1 > vp.bbox.x0 - 15.0 and g.bbox.x0 < vp.bbox.x1 + 15.0)
                 and (4.0 <= (g.baseline_y - line_y) <= 24.0)
             ]
-            # If wide bar (>= 40pt) with text below and no tight text resting directly on top, it's a rule bar
-            if vp.bbox.width >= 40.0 and below_close and len(above_close) <= 1:
+            # Check for short horizontal stroke immediately to the left of an `o` glyph -> vector `\multimap` (`—o`)
+            if not above_close and 6.0 <= vp.bbox.width <= 15.0:
+                mm_o = next(
+                    (
+                        g
+                        for g in page_ir.glyphs
+                        if g.char == "o"
+                        and -2.0 <= (g.bbox.x0 - vp.bbox.x1) <= 2.5
+                        and (g.bbox.y0 - 1.5) <= line_y <= (g.bbox.y1 + 1.5)
+                    ),
+                    None,
+                )
+                if mm_o is not None:
+                    vp.role = "vector_multimap"
+                    page_ir.glyphs.append(
+                        Glyph(
+                            glyph_id=f"p{page_ir.page:03d}_vmm_{vp.path_id}",
+                            page=page_ir.page,
+                            char="\u2014",
+                            codepoint=0x2014,
+                            font=mm_o.font,
+                            size=mm_o.size,
+                            flags=0,
+                            bbox=vp.bbox,
+                            origin_x=round(mm_o.origin_x - 0.1, 2),
+                            baseline_y=mm_o.baseline_y,
+                            color=0,
+                            render_order=mm_o.render_order - 1,
+                        )
+                    )
+                    continue
+            # Check if there is a premise line directly above (6..26pt above)
+            above_prem = [
+                g
+                for g in page_ir.glyphs
+                if g.char.strip()
+                and (g.bbox.x1 > vp.bbox.x0 - 15.0 and g.bbox.x0 < vp.bbox.x1 + 15.0)
+                and (6.0 <= (line_y - g.baseline_y) <= 26.0)
+            ]
+            # If bar (>= 25pt with premise+conclusion, or >= 40pt with conclusion) and no tight text resting directly on top, it's a rule bar
+            if (
+                (vp.bbox.width >= 40.0 and below_close and len(above_close) <= 1)
+                or (vp.bbox.width >= 25.0 and below_close and above_prem and len(above_close) == 0)
+            ):
                 vp.role = "rule_bar"
                 rule_bars.append(RuleBar(page=page_ir.page, bbox=vp.bbox, source="vector"))
             elif above_close:
