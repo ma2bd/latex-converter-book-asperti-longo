@@ -11,6 +11,7 @@ from pdf2latex.document.bibtex import (
     link_in_text_citations,
     parse_bib_entry,
 )
+from pdf2latex.emit.errata import apply_errata_to_chapter
 from pdf2latex.emit.idiomatic import idiomatic_transform_lines, to_title_case
 from pdf2latex.layout import LayoutBlock, PageLayout
 from pdf2latex.model import RasterImage
@@ -68,6 +69,9 @@ class AssembledBook:
     all_page_layouts: list[PageLayout] = field(default_factory=list)
     unresolved_refs: list[str] = field(default_factory=list)
     style: str = "idiomatic"
+    apply_errata: bool = True
+    errata_applied: list[str] = field(default_factory=list)
+    errata_unmatched: list[str] = field(default_factory=list)
 
 
 def _should_merge_cross_page(prev: LayoutBlock, nxt: LayoutBlock) -> bool:
@@ -522,9 +526,10 @@ def assemble_document(
     profile: BookProfile,
     *,
     style: str = "idiomatic",
+    apply_errata: bool = True,
 ) -> AssembledBook:
     """Assemble all analyzed PageLayouts into front matter, chapters, and bibliography."""
-    book = AssembledBook(all_page_layouts=page_layouts, style=style)
+    book = AssembledBook(all_page_layouts=page_layouts, style=style, apply_errata=apply_errata)
 
     # Flatten blocks in order and merge cross-page split paragraphs
     all_blocks: list[LayoutBlock] = []
@@ -606,5 +611,11 @@ def assemble_document(
         if style == "idiomatic":
             chap.body_lines = link_in_text_citations(chap.body_lines, cite_index)
             chap.body_lines = idiomatic_transform_lines(chap.body_lines)
+        if apply_errata:
+            chap.body_lines, applied_ids, unmatched_ids = apply_errata_to_chapter(
+                chap.number, chap.body_lines
+            )
+            book.errata_applied.extend(applied_ids)
+            book.errata_unmatched.extend(unmatched_ids)
 
     return book

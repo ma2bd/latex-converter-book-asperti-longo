@@ -68,6 +68,7 @@ def run_pipeline(
     profile_dir: Path | None = None,
     clean: bool = False,
     style: str = "idiomatic",
+    apply_errata: bool = True,
 ) -> AssembledBook:
     if clean and out_dir.exists():
         shutil.rmtree(out_dir)
@@ -78,7 +79,7 @@ def run_pipeline(
         page_layouts = [analyze_page_layout(ir, profile, pdf_doc=doc) for ir in page_irs]
     finally:
         doc.close()
-    book = assemble_document(page_layouts, profile, style=style)
+    book = assemble_document(page_layouts, profile, style=style, apply_errata=apply_errata)
     emit_latex_project(book, pdf_path, out_dir)
     return book
 
@@ -105,6 +106,12 @@ def main(argv: list[str] | None = None) -> int:
     p_bld.add_argument("--pages", type=str, default=None)
     p_bld.add_argument("--chapter", type=int, default=None)
     p_bld.add_argument("--style", choices=["idiomatic", "faithful"], default="idiomatic")
+    p_bld.add_argument(
+        "--apply-errata",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Apply verified 1991 manuscript errata highlighted in red (default: enabled).",
+    )
     p_bld.add_argument("--clean", action="store_true")
     p_bld.add_argument("--strict", action="store_true")
 
@@ -121,6 +128,12 @@ def main(argv: list[str] | None = None) -> int:
     p_val.add_argument("--pages", type=str, default=None)
     p_val.add_argument("--chapter", type=int, default=None)
     p_val.add_argument("--style", choices=["idiomatic", "faithful"], default="idiomatic")
+    p_val.add_argument(
+        "--apply-errata",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Apply verified 1991 manuscript errata highlighted in red (default: enabled).",
+    )
     p_val.add_argument("--strict", action="store_true")
 
     # benchmark
@@ -133,6 +146,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_bmk.add_argument("--out", type=Path, default=Path("build/benchmark"))
     p_bmk.add_argument("--style", choices=["idiomatic", "faithful"], default="idiomatic")
+    p_bmk.add_argument(
+        "--apply-errata",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Apply verified 1991 manuscript errata highlighted in red (default: enabled).",
+    )
 
     # check-determinism
     p_det = sub.add_parser("check-determinism", help="Run pipeline twice into clean dirs and verify byte-identical outputs.")
@@ -141,6 +160,12 @@ def main(argv: list[str] | None = None) -> int:
     p_det.add_argument("--out-b", type=Path, default=Path("build/det_b"))
     p_det.add_argument("--pages", type=str, default=None)
     p_det.add_argument("--style", choices=["idiomatic", "faithful"], default="idiomatic")
+    p_det.add_argument(
+        "--apply-errata",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Apply verified 1991 manuscript errata highlighted in red (default: enabled).",
+    )
 
     # viz-page
     p_viz = sub.add_parser("viz-page", help="Render layout bounding-box diagnostic overlay for a page.")
@@ -163,7 +188,14 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "build":
         pages = parse_page_spec(args.pages, args.chapter)
-        book = run_pipeline(args.pdf, args.out, pages=pages, clean=args.clean, style=args.style)
+        book = run_pipeline(
+            args.pdf,
+            args.out,
+            pages=pages,
+            clean=args.clean,
+            style=args.style,
+            apply_errata=args.apply_errata,
+        )
         report = validate_book(book, tex_dir=args.out)
         json_p, md_p = write_coverage_reports(report, args.report_dir)
         print(
@@ -174,6 +206,7 @@ def main(argv: list[str] | None = None) -> int:
             f"raster_tikzcd={report.raster_diagrams_reconstructed}, "
             f"fallbacks={report.diagram_fallbacks}, "
             f"inf_rules={report.inference_rules_reconstructed}, "
+            f"errata={len(book.errata_applied)}, "
             f"math_issues={len(report.math_issues)}"
         )
         print(f"Reports: {json_p}, {md_p}")
@@ -194,7 +227,14 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "validate":
         pages = parse_page_spec(args.pages, args.chapter)
-        book = run_pipeline(args.pdf, args.out, pages=pages, clean=True, style=args.style)
+        book = run_pipeline(
+            args.pdf,
+            args.out,
+            pages=pages,
+            clean=True,
+            style=args.style,
+            apply_errata=args.apply_errata,
+        )
         comp = compile_latex(args.out / "main.tex", passes=2)
         report = validate_book(book, tex_dir=args.out, compilation=comp)
         json_p, md_p = write_coverage_reports(report, args.report_dir)
@@ -203,7 +243,8 @@ def main(argv: list[str] | None = None) -> int:
             f"glyphs={report.total_glyphs}, pending={report.pending_glyphs_count}, "
             f"unresolved={len(report.unresolved_glyphs)}, math_issues={len(report.math_issues)}, "
             f"vec_diagrams={report.vector_diagrams_reconstructed}, "
-            f"raster_tikzcd={report.raster_diagrams_reconstructed}, fallbacks={report.diagram_fallbacks}"
+            f"raster_tikzcd={report.raster_diagrams_reconstructed}, fallbacks={report.diagram_fallbacks}, "
+            f"errata={len(book.errata_applied)}"
         )
         print(f"Reports: {json_p}, {md_p}")
         if args.strict and (
@@ -220,7 +261,14 @@ def main(argv: list[str] | None = None) -> int:
 
         spec = yaml.safe_load(args.profile.read_text(encoding="utf-8"))
         b_pages = [int(e["pdf_page"]) for e in spec.get("benchmark_pages", [])]
-        book = run_pipeline(args.pdf, args.out, pages=b_pages, clean=True, style=args.style)
+        book = run_pipeline(
+            args.pdf,
+            args.out,
+            pages=b_pages,
+            clean=True,
+            style=args.style,
+            apply_errata=args.apply_errata,
+        )
         res = run_benchmark(book, args.profile)
         print(f"Benchmark: {res['passed']}/{res['total']} pages passed.")
         for p in res["pages"]:
@@ -231,8 +279,22 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "check-determinism":
         pages = parse_page_spec(args.pages, None)
-        run_pipeline(args.pdf, args.out_a, pages=pages, clean=True, style=args.style)
-        run_pipeline(args.pdf, args.out_b, pages=pages, clean=True, style=args.style)
+        run_pipeline(
+            args.pdf,
+            args.out_a,
+            pages=pages,
+            clean=True,
+            style=args.style,
+            apply_errata=args.apply_errata,
+        )
+        run_pipeline(
+            args.pdf,
+            args.out_b,
+            pages=pages,
+            clean=True,
+            style=args.style,
+            apply_errata=args.apply_errata,
+        )
         res = check_determinism(args.out_a, args.out_b)
         print(f"Determinism: identical={res['identical']}, files_compared={res['files_compared']}")
         for d in res["diffs"][:20]:

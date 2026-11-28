@@ -434,3 +434,46 @@ def test_models_parity_and_nested_scripts_and_turnstiles() -> None:
     segs_art, _ = parse_mixed_line(ln_art, profile)
     out_art = serialize_mixed_segments(segs_art)
     assert r"is a $\lambda$-term in CCC's" in out_art
+
+
+def test_errata_application_and_red_cover_note() -> None:
+    from pdf2latex.document.assembler import AssembledBook
+    from pdf2latex.emit.errata import apply_errata_to_chapter
+    from pdf2latex.emit.latex_emitter import _build_titlepage_tex
+    from pdf2latex.layout.analyzer import LayoutBlock
+
+    # Page-scoped errata rule applies on exact source PDF page and wraps correction in \erratum{...}
+    lines = [
+        "% --- Source PDF page 135 ---",
+        r"  \item[(i)] 0 $xZ\cong Z$",
+        "% --- Source PDF page 136 ---",
+        r"  \item[(i)] 0 $xZ\cong Z$",
+    ]
+    updated, applied, _unmatched = apply_errata_to_chapter(6, lines)
+    assert "6.4" in applied
+    assert r"\erratum{0}" in updated[1]
+    # Second occurrence on another page is untouched (single-application rule)
+    assert updated[3] == lines[3]
+
+    # Red editorial cover note on titlepage reflects apply_errata flag
+    tp_block = LayoutBlock(
+        kind="title_line",
+        page=1,
+        y0=260.0,
+        y1=290.0,
+        bbox=BBox(50.0, 260.0, 400.0, 290.0),
+        latex="Sample Title",
+        raw_text="Sample Title",
+        meta={"size": 24.0},
+    )
+    book_with = AssembledBook(title_lines=[tp_block], apply_errata=True)
+    tp_with = _build_titlepage_tex(book_with)
+    assert r"\color{ErrataRed}" in tp_with
+    assert "automatically processing" in tp_with
+    assert "highlighted in red" in tp_with
+
+    book_without = AssembledBook(title_lines=[tp_block], apply_errata=False)
+    tp_without = _build_titlepage_tex(book_without)
+    assert r"\color{ErrataRed}" in tp_without
+    assert "automatically processing" in tp_without
+    assert "highlighted in red" not in tp_without

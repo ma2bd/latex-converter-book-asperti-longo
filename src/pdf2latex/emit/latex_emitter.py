@@ -186,6 +186,15 @@ _MACROS_TEX = r"""% Mathematical and stylistic macros for Categories, Types, and
 \newcommand{\Funct}{\mathrm{Funct}}
 
 \providecommand{\multimap}{\mathrel{-\mkern-6mu\circ}}
+
+% Editorial errata highlighting (verified corrections to the original 1991 manuscript)
+\definecolor{ErrataRed}{RGB}{185,28,28}
+\DeclareRobustCommand{\erratum}[1]{%
+  \begingroup
+  \ifmmode\else\hypersetup{linkcolor=ErrataRed,citecolor=ErrataRed}\fi
+  \color{ErrataRed}#1%
+  \endgroup
+}
 """
 
 
@@ -226,6 +235,20 @@ def _build_titlepage_tex(book: AssembledBook) -> str:
         lines.append(" \\\\[0.8em]\n".join(other_lines) + r"\par")
         lines.append(r"\endgroup")
     lines.append(r"\vfill")
+    if book.apply_errata:
+        cover_note = (
+            r"Editorial note: This \LaTeX{} edition was obtained by automatically processing "
+            r"the original 1991 PDF manuscript. Corrections to verified errata in the original "
+            r"manuscript are highlighted in red."
+        )
+    else:
+        cover_note = (
+            r"Editorial note: This \LaTeX{} edition was obtained by automatically processing "
+            r"the original 1991 PDF manuscript."
+        )
+    lines.append(r"\begin{center}")
+    lines.append(r"\parbox{0.86\textwidth}{\centering\small\itshape\color{ErrataRed} " + cover_note + r"}")
+    lines.append(r"\end{center}")
     lines.append(r"\end{titlepage}")
     return "\n".join(lines)
 

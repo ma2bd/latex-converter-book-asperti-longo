@@ -102,6 +102,12 @@ By default (`--style idiomatic`), the emitter produces modern, publication-grade
 
 Pass `--style faithful` to preserve the original 1991 typography (`bookformal` fixed numbering, ALL-CAPS chapter headings, raw `thebibliography`).
 
+### Verified Manuscript Errata (`--apply-errata` / `--no-apply-errata`)
+
+By default (`--apply-errata`, used by all `Makefile` targets), verified mathematical and cross-reference errata from the original 1991 manuscript are applied deterministically (strictly scoped by chapter and source PDF page) and highlighted in red via the `\erratum{...}` macro (`ErrataRed` in `macros.tex`). The cover page (`frontmatter/titlepage.tex`) also includes a red editorial note explaining that the document was obtained by automatically processing the original 1991 PDF manuscript (and that errata corrections appear in red).
+
+Pass `--no-apply-errata` (or `make validate ERRATA_FLAG=--no-apply-errata`) to reproduce the unamended 1991 text verbatim.
+
 Machine-readable and human-readable validation reports are written to `build/reports/coverage.json` and `build/reports/coverage.md`.
 
 ---
@@ -109,11 +115,14 @@ Machine-readable and human-readable validation reports are written to `build/rep
 ## Command-Line Interface
 
 ```bash
-# Full build (idiomatic LaTeX default) with strict exit-code checking
+# Full build (idiomatic LaTeX + red-highlighted errata default) with strict exit-code checking
 .venv/bin/python -m pdf2latex build inputs/book.pdf --out build/latex --clean --strict
 
+# Build without applying original-manuscript errata
+.venv/bin/python -m pdf2latex build inputs/book.pdf --no-apply-errata --out build/latex_unamended --clean --strict
+
 # Faithful 1991-style build (preserving exact original numbering and ALL-CAPS chapter headings)
-.venv/bin/python -m pdf2latex build inputs/book.pdf --style faithful --out build/latex_faithful --clean --strict
+.venv/bin/python -m pdf2latex build inputs/book.pdf --style faithful --no-apply-errata --out build/latex_faithful --clean --strict
 
 # Reconstruct specific pages or a single chapter (1..12)
 .venv/bin/python -m pdf2latex build inputs/book.pdf --pages 75,79,85,89,91 --out build/sample
