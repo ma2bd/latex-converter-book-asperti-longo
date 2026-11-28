@@ -101,7 +101,7 @@ def test_idiomatic_transformations() -> None:
 
     lines = [
         r"\begin{definition}",
-        r"A \textbf{pullback} in $\mathbf{C}$ has $\mathrm{id}_{a}$, $\{\langle x,y\rangle /x\in A,y\in B\}$, $\{X/R\}$, $\{[N/x]M\}$, $f:a\to b$ and $\delta\circ!\mathrm{fst}$, i.e. a morphism.",
+        r"A \textbf{pullback} in $\mathbf{C}$ has $\mathrm{id}_{a}$, $\{\langle x,y\rangle /x\in A,y\in B\}$, $\{X/R\}$, $\{[N/x]M\}$, $g(-n)=\setminus g(n)$, $f:a\to b$ and $\delta\circ!\mathrm{fst}$, i.e. a morphism.",
         r"\end{definition}",
         r"\begin{tikzcd}",
         r"  a \arrow[r, \"{f\circ g}\"] & b",
@@ -118,6 +118,7 @@ def test_idiomatic_transformations() -> None:
     assert r"\{\langle x,y\rangle \mid x\in A,y\in B\}" in out
     assert r"\{X/R\}" in out
     assert r"\{[N/x]M\}" in out
+    assert r"g(-n)=\bar{g}(n)" in out
     assert r"f \colon a\to b" in out
     assert r"\delta\circ\mathord{!}\fst" in out
     assert r"f\,\circ\, g" in out

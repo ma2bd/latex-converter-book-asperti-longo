@@ -208,6 +208,9 @@ def _idiomatic_math_expr(expr: str) -> str:
     # so TeX does not treat `!` as `\mathclose` and strip binary spacing from preceding `\circ` / `\otimes`
     s = re.sub(r"(?<!\\mathord\{)!(?=[A-Za-z\\(])", lambda _: r"\mathord{!}", s)
 
+    # 4b. Unary prefix `\setminus g(n)` (source Word 5.1 `\g(n)` shorthand for inverse/negated map) -> `\bar{g}(n)`
+    s = re.sub(r"(?:^|(?<=[=,(\s]))\\setminus\s*([a-z])(?=\()", r"\\bar{\1}", s)
+
     # 5. Set comprehensions `\{ x / P(x) \}` and `\{ x | P(x) \}` -> `\{ x \mid P(x) \}`
     s = _rewrite_set_comprehensions(s)
 
