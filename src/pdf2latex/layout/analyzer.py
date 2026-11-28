@@ -33,7 +33,7 @@ _CHAPTER_RE = re.compile(r"^Chapter\s+(\d+)\s*$")
 _SUBSECTION_RE = re.compile(r"^(\d+\.\d+\.\d+)(?:\.?\s+|\.(?=[A-Z]))(.+)$")
 _SECTION_RE = re.compile(r"^(\d+\.\d+)\.?\s+(.+)$")
 _NUMBERED_THEOREM_RE = re.compile(
-    r"^(\d+\.(?:A\.\d+|\d+(?:\.\d+){1,2}))\.?\s+(Definition|Proposition|Lemma|Theorem|Corollary|Remarks|Remark|Examples|Example|Exercises|Exercise|Fact|Observation)\.?\s*(.*)$"
+    r"^(\d+\.(?:A\.\d+|\d+(?:\.\d+){0,2}))\.?\s+(Definition|Proposition|Lemma|Theorem|Corollary|Remarks|Remark|Examples|Example|Exercises|Exercise|Fact|Observation)\.?\s*(.*)$"
 )
 _NAMED_THEOREM_RE = re.compile(
     r"^(\d+\.\d+\.\d+)\.?\s+((?:[A-Z][a-z]+\s+){1,2})(Lemma|Theorem|Proposition|Corollary|Definition)(?:\s*(\([A-Z]+\)))?\.?\s*(.*)$"
@@ -1154,8 +1154,9 @@ def analyze_page_layout(
             i = j
             continue
 
-        # Numbered theorem-like header (`1.1.1 Definition ...`) or named theorem (`2.6.7 Pullback Lemma (PBL) ...`)
-        m_thm = _NUMBERED_THEOREM_RE.match(txt)
+        # Numbered theorem-like header (`1.1.1 Definition ...`, or missing-chapter-prefix 12pt bold `1.2 Examples`)
+        # or named theorem (`2.6.7 Pullback Lemma (PBL) ...`)
+        m_thm = _NUMBERED_THEOREM_RE.match(txt) if ln.dominant_size < 13.5 else None
         m_named = _NAMED_THEOREM_RE.match(txt) if not m_thm else None
         if (m_thm or m_named) and ln.items and ln.items[0].glyph.is_bold:
             if m_thm:

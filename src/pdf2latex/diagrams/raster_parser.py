@@ -62,16 +62,32 @@ class _RArrow:
     dashed: bool = False
     bend: str = ""  # "", "bend left", "bend right"
     is_equals: bool = False
+    is_single_shaft: bool = False
+    has_true_head: bool = False
     pts_bbox: BBox = field(default_factory=lambda: BBox(0, 0, 0, 0))
+    path_pts: list[tuple[float, float]] = field(default_factory=list)
 
     @property
     def bbox(self) -> BBox:
+        if self.path_pts:
+            xs = [p[0] for p in self.path_pts]
+            ys = [p[1] for p in self.path_pts]
+            return BBox(min(xs), min(ys), max(xs), max(ys))
         return BBox(
             min(self.tail[0], self.head[0]),
             min(self.tail[1], self.head[1]),
             max(self.tail[0], self.head[0]),
             max(self.tail[1], self.head[1]),
         )
+
+
+def _point_to_arrow_dist(pt: tuple[float, float], arrow: _RArrow) -> float:
+    """Minimum Euclidean distance from `pt` to the actual pixel polyline of `arrow` (prevents curved
+    arrows whose chord crosses straight arrows from stealing straight arrows' labels)."""
+    pts = arrow.path_pts
+    if len(pts) >= 2:
+        return min(_point_to_segment_dist(pt, a, b) for a, b in zip(pts, pts[1:]))
+    return _point_to_segment_dist(pt, arrow.tail, arrow.head)
 
 
 @dataclass
@@ -274,7 +290,25 @@ def _make_arrow_from_path(
     if chord > 20.0 and max_d / chord >= 0.11 and max_d >= 5.0:
         bend = "bend left" if signed_d < 0 else "bend right"
 
-    return _RArrow(tail=tail, head=head, dashed=False, bend=bend, is_equals=is_equals, pts_bbox=bb)
+    step = max(1, len(path_dir) // 20)
+    sampled = [(float(p[1]), float(p[0])) for p in path_dir[::step]]
+    end_pt = (float(path_dir[-1][1]), float(path_dir[-1][0]))
+    if not sampled or sampled[-1] != end_pt:
+        sampled.append(end_pt)
+
+    has_true_head = (not is_equals) and (force_head_at_end is not None or abs(m1 - m2) >= 4)
+
+    return _RArrow(
+        tail=tail,
+        head=head,
+        dashed=False,
+        bend=bend,
+        is_equals=is_equals,
+        is_single_shaft=is_equals,
+        has_true_head=has_true_head,
+        pts_bbox=bb,
+        path_pts=sampled,
+    )
 
 
 def _parse_solid_arrows(comp: _Comp, ink: np.ndarray, depth: int = 0) -> list[_RArrow]:
@@ -376,7 +410,7 @@ def _assemble_dashed_arrows(
         xs = [p[1] for p in all_pts]
         ys = [p[0] for p in all_pts]
         span = math.hypot(max(xs) - min(xs), max(ys) - min(ys))
-        if span < (14.0 if has_head else 24.0):
+        if span < (14.0 if has_head else 18.0):
             continue
 
         # Find two farthest centers among group components
@@ -419,7 +453,22 @@ def _assemble_dashed_arrows(
             bend = "bend left" if signed_max < 0 else "bend right"
 
         bb = BBox(float(min(xs)), float(min(ys)), float(max(xs)), float(max(ys)))
-        arrows.append(_RArrow(tail=tail, head=head, dashed=True, bend=bend, pts_bbox=bb))
+        # Order dash centers along tail->head projection so polyline distance tracks curved dashed arrows
+        ordered_pts = sorted(
+            centers,
+            key=lambda p: (p[0] - tail[0]) * vx + (p[1] - tail[1]) * vy,
+        )
+        arrows.append(
+            _RArrow(
+                tail=tail,
+                head=head,
+                dashed=True,
+                bend=bend,
+                has_true_head=has_head,
+                pts_bbox=bb,
+                path_pts=ordered_pts,
+            )
+        )
         for cid, _, _ in group:
             used_ids.add(cid)
 
@@ -527,7 +576,7 @@ def _format_token_latex(glyphs: list[_RGlyph]) -> str:
     res = res.replace(r"\times _{", r"\times_{")
     # Clean double-wrapped lifting superscript `a^{^{\circ}}` -> `a^{\circ}` and trailing unary `a\circ` -> `a^{\circ}`
     res = res.replace(r"^{^{\circ}}", r"^{\circ}")
-    res = re.sub(r"([a-zA-Z])\\circ(?=$|[\],)\s])", r"\1^{\\circ}", res)
+    res = re.sub(r"([a-zA-Z])\\circ(?=$|[\],)])", r"\1^{\\circ}", res)
     # Fix double-scripts like `a'^{b}` or `a_{b}_{c}`
     res = re.sub(r"([A-Za-z0-9\}\)])'([_^]\{)", r"{\1'}\2", res)
     res = re.sub(r"(_\{[^{}]*\})(_\{)", r"{\1}\2", res)
@@ -738,17 +787,55 @@ def parse_raster_diagram(doc: pymupdf.Document, image: RasterImage) -> RasterDia
                 eq_used.add(partner)
                 b = solid_arrows[partner]
                 my = (a.bbox.cy + b.bbox.cy) * 0.5
+                t_pt = (min(a.bbox.x0, b.bbox.x0), my)
+                h_pt = (max(a.bbox.x1, b.bbox.x1), my)
                 all_arrows.append(
                     _RArrow(
-                        tail=(min(a.bbox.x0, b.bbox.x0), my),
-                        head=(max(a.bbox.x1, b.bbox.x1), my),
+                        tail=t_pt,
+                        head=h_pt,
                         is_equals=True,
+                        is_single_shaft=False,
                         pts_bbox=a.bbox.union(b.bbox),
+                        path_pts=[t_pt, h_pt],
                     )
                 )
                 continue
         all_arrows.append(a)
     all_arrows.extend(dashed_arrows)
+
+    # Step 3b: Fuse `\to` / `\leftarrow` arrowhead glyphs touching the end of an unpaired single horizontal shaft
+    # (e.g. `p082_i02`, where the arrowhead broke off the shaft and was recognized as a `\to` glyph).
+    absorbed_rg_idxs: set[int] = set()
+    for a in all_arrows:
+        if not (a.is_equals and a.is_single_shaft):
+            continue
+        if abs(a.tail[1] - a.head[1]) > 4.0:
+            continue
+        x_lo = min(a.tail[0], a.head[0])
+        x_hi = max(a.tail[0], a.head[0])
+        ym = (a.tail[1] + a.head[1]) * 0.5
+        for ri, rg in enumerate(rglyphs):
+            if ri in absorbed_rg_idxs or rg.latex not in (r"\to", r"\leftarrow"):
+                continue
+            if abs(rg.bbox.cy - ym) <= 6.0:
+                if abs(rg.x0 - x_hi) <= 7.0 or abs(rg.bbox.cx - x_hi) <= 7.0:
+                    absorbed_rg_idxs.add(ri)
+                    a.tail = (x_lo, ym)
+                    a.head = (rg.x1, ym)
+                    a.is_equals = False
+                    a.is_single_shaft = False
+                    a.path_pts = [a.tail, a.head]
+                    break
+                if abs(rg.x1 - x_lo) <= 7.0 or abs(rg.bbox.cx - x_lo) <= 7.0:
+                    absorbed_rg_idxs.add(ri)
+                    a.tail = (x_hi, ym)
+                    a.head = (rg.x0, ym)
+                    a.is_equals = False
+                    a.is_single_shaft = False
+                    a.path_pts = [a.tail, a.head]
+                    break
+    if absorbed_rg_idxs:
+        rglyphs = [rg for ri, rg in enumerate(rglyphs) if ri not in absorbed_rg_idxs]
 
     if not all_arrows or len(rglyphs) < 2:
         return RasterDiagramResult(
@@ -773,8 +860,8 @@ def parse_raster_diagram(doc: pymupdf.Document, image: RasterImage) -> RasterDia
                 if g_vis[j]:
                     continue
                 b2 = rglyphs[j].bbox
-                same_band = abs(b1.cy - b2.cy) <= 7.5
                 h_gap = max(0.0, max(b1.x0 - b2.x1, b2.x0 - b1.x1))
+                same_band = abs(b1.cy - b2.cy) <= (10.5 if h_gap <= 3.5 else 7.5)
                 if same_band and h_gap <= 6.5:
                     # Do not merge across a vertical arrow shaft separating two tokens
                     gap_x0, gap_x1 = min(b1.x1, b2.x1), max(b1.x0, b2.x0)
@@ -799,6 +886,150 @@ def parse_raster_diagram(doc: pymupdf.Document, image: RasterImage) -> RasterDia
         )
         for grp in token_groups
     ]
+
+    # Step 4b: Fuse arrows broken in two ways common in Classic Mac 72-dpi QuickDraw drawings:
+    #   (i) A single headless shaft collinear with a headed arrow across an inline label gap
+    #       (e.g. `p020_i02` vertical arrows interrupted by `<p_a,p_b>` / `<q_a,q_b>`).
+    #   (ii) Segmented outer curved arcs whose adjacent pieces meet at a floating joint with NO
+    #        text token nearby (e.g. `p045_i01` top & bottom curved arrows drawn in 3–5 pieces).
+    def _min_tok_dist(pt: tuple[float, float]) -> float:
+        return min((_point_to_box_dist(pt, tb) for tb in token_boxes), default=999.0)
+
+    def _recompute_bend(pts: list[tuple[float, float]]) -> str:
+        if len(pts) < 3:
+            return ""
+        int_path = [(int(round(p[1])), int(round(p[0]))) for p in pts]
+        md, _k, sd = _max_perp_dev(int_path)
+        ch = _dist(pts[0], pts[-1])
+        ratio_thr = 0.06 if ch >= 120.0 else 0.11
+        if ch > 20.0 and md / ch >= ratio_thr and md >= 5.0:
+            return "bend left" if sd < 0 else "bend right"
+        return ""
+
+    # (i) Collinear headless shaft + headed arrow separated by an inline label gap
+    fused_inline = True
+    while fused_inline:
+        fused_inline = False
+        for i_s, sa in enumerate(all_arrows):
+            if not (sa.is_equals and sa.is_single_shaft):
+                continue
+            sa_vert = abs(sa.tail[0] - sa.head[0]) <= 3.5
+            sa_horiz = abs(sa.tail[1] - sa.head[1]) <= 3.5
+            if not (sa_vert or sa_horiz):
+                continue
+            best_j: int | None = None
+            best_gap = 999.0
+            for j_h, hb in enumerate(all_arrows):
+                if j_h == i_s or hb.is_equals:
+                    continue
+                if sa_vert and abs(hb.tail[0] - hb.head[0]) <= 3.5 and abs(sa.bbox.cx - hb.bbox.cx) <= 5.0:
+                    # Gap between sa and hb.tail (the non-arrow end of hb)
+                    d1 = abs(sa.tail[1] - hb.tail[1])
+                    d2 = abs(sa.head[1] - hb.tail[1])
+                    gap = min(d1, d2)
+                    outer = sa.head if d1 < d2 else sa.tail
+                    # Ensure outer -> hb.tail -> hb.head moves monotonically in one direction
+                    if 4.0 <= gap <= 32.0 and (hb.tail[1] - outer[1]) * (hb.head[1] - hb.tail[1]) > 0:
+                        if gap < best_gap:
+                            best_gap = gap
+                            best_j = j_h
+                elif sa_horiz and abs(hb.tail[1] - hb.head[1]) <= 3.5 and abs(sa.bbox.cy - hb.bbox.cy) <= 5.0:
+                    d1 = abs(sa.tail[0] - hb.tail[0])
+                    d2 = abs(sa.head[0] - hb.tail[0])
+                    gap = min(d1, d2)
+                    outer = sa.head if d1 < d2 else sa.tail
+                    if 4.0 <= gap <= 42.0 and (hb.tail[0] - outer[0]) * (hb.head[0] - hb.tail[0]) > 0:
+                        if gap < best_gap:
+                            best_gap = gap
+                            best_j = j_h
+            if best_j is not None:
+                hb = all_arrows[best_j]
+                d1 = _dist(sa.tail, hb.tail)
+                d2 = _dist(sa.head, hb.tail)
+                outer = sa.head if d1 < d2 else sa.tail
+                merged_pts = [outer, hb.tail] + (hb.path_pts[1:] if len(hb.path_pts) >= 2 else [hb.head])
+                hb.tail = outer
+                hb.path_pts = merged_pts
+                hb.pts_bbox = hb.pts_bbox.union(sa.pts_bbox)
+                all_arrows.pop(i_s)
+                fused_inline = True
+                break
+
+    # (ii) Segmented outer arcs meeting at floating joints (far from any text token)
+    fused_arc = True
+    while fused_arc:
+        fused_arc = False
+        best_pair: tuple[int, int, str, float] | None = None
+        for ia in range(len(all_arrows)):
+            a = all_arrows[ia]
+            if a.is_equals and not a.is_single_shaft:
+                continue
+            for ib in range(ia + 1, len(all_arrows)):
+                b = all_arrows[ib]
+                if b.is_equals and not b.is_single_shaft:
+                    continue
+                for mode, p_a, p_b in (
+                    ("ht", a.head, b.tail),
+                    ("th", a.tail, b.head),
+                    ("tt", a.tail, b.tail),
+                    ("hh", a.head, b.head),
+                ):
+                    d = _dist(p_a, p_b)
+                    if d <= 28.0 and _min_tok_dist(p_a) >= 10.0 and _min_tok_dist(p_b) >= 10.0:
+                        # Avoid merging perpendicular/reversing segments: check outer endpoints are farther apart
+                        oa = a.tail if mode[0] == "h" else a.head
+                        ob = b.head if mode[1] == "t" else b.tail
+                        if _dist(oa, ob) > max(_dist(a.tail, a.head), _dist(b.tail, b.head)) + 4.0:
+                            if best_pair is None or d < best_pair[3]:
+                                best_pair = (ia, ib, mode, d)
+        if best_pair is not None:
+            ia, ib, mode, _d = best_pair
+            a, b = all_arrows[ia], all_arrows[ib]
+            pts_a = list(a.path_pts) if a.path_pts else [a.tail, a.head]
+            pts_b = list(b.path_pts) if b.path_pts else [b.tail, b.head]
+            if mode == "ht":
+                merged_pts = pts_a + pts_b
+                start_has_head = False
+                end_has_head = b.has_true_head
+            elif mode == "th":
+                merged_pts = pts_b + pts_a
+                start_has_head = False
+                end_has_head = a.has_true_head
+            elif mode == "tt":
+                merged_pts = list(reversed(pts_a)) + pts_b
+                start_has_head = a.has_true_head
+                end_has_head = b.has_true_head
+            else:  # "hh"
+                merged_pts = pts_a + list(reversed(pts_b))
+                start_has_head = False
+                end_has_head = False
+            # Orient so the genuine arrowhead (`has_true_head`) sits at `head`, breaking ties left-to-right!
+            if start_has_head and not end_has_head:
+                merged_pts = list(reversed(merged_pts))
+                merged_has_head = True
+            elif end_has_head and not start_has_head:
+                merged_has_head = True
+            else:
+                if merged_pts[0][0] > merged_pts[-1][0]:
+                    merged_pts = list(reversed(merged_pts))
+                merged_has_head = start_has_head or end_has_head
+            # If solid piece is in the chain, treat the merged outer arc as solid (only dashed if all dashed)
+            is_dash = a.dashed and b.dashed
+            is_eq = a.is_equals and b.is_equals and not merged_has_head
+            merged_arrow = _RArrow(
+                tail=merged_pts[0],
+                head=merged_pts[-1],
+                dashed=is_dash,
+                bend=_recompute_bend(merged_pts),
+                is_equals=is_eq,
+                is_single_shaft=is_eq,
+                has_true_head=merged_has_head,
+                pts_bbox=a.pts_bbox.union(b.pts_bbox),
+                path_pts=merged_pts,
+            )
+            all_arrows[ia] = merged_arrow
+            all_arrows.pop(ib)
+            fused_arc = True
 
     # Step 5: Cluster arrows into 1 or more side-by-side diagrams (via spatial proximity + shared node tokens)
     n_arr = len(all_arrows)
@@ -954,14 +1185,40 @@ def parse_raster_diagram(doc: pymupdf.Document, image: RasterImage) -> RasterDia
                     e0["shift"] = "shift left=0.8ex"
                     e1["shift"] = "shift right=0.8ex"
 
-        # Assign edge labels to nearest arrow segment
+        # Separate panel captions (`in C`, `(Diag. Eval)`, `Objects (...)`, `Morphisms ...`) from edge labels,
+        # and assign real edge labels to the nearest arrow polyline (`_point_to_arrow_dist`).
+        import re as _re
+
+        _CAPTION_TOKEN_RE = _re.compile(
+            r"(?:\\text\{ in \}|Mo_\{rp\}|Morphisms|\bObjects\b|\\mathrm\{Obj\}ects|Dag\\mathrm\{Eval\}|\(d_\{ag\}|Yoneda)"
+        )
+        cl_y0 = min(a.bbox.y0 for a in cl)
+        cl_y1 = max(a.bbox.y1 for a in cl)
+        cl_cy = (cl_y0 + cl_y1) * 0.5
+        top_captions: list[tuple[float, str]] = []
+        bot_captions: list[tuple[float, str]] = []
+
+        def _clean_caption(raw_c: str) -> str:
+            c = raw_c.replace("Mo_{rp}hisms", r"\text{Morphisms }").replace(r"\mathrm{Obj}ects", r"\text{Objects }")
+            c = c.replace(r"Dag\mathrm{Eval}", r"\text{Diag. Eval}").replace(r"(d_{ag}", r"(\text{diag. }")
+            c = c.replace("Yoneda", r"\text{Yoneda}")
+            return c.strip()
+
         for ti in label_idxs:
             bb = token_boxes[ti]
+            lbl = _format_token_latex(token_groups[ti])
+            is_outside_y = bb.y0 >= cl_y1 + 5.0 or bb.y1 <= cl_y0 - 6.0
+            if _CAPTION_TOKEN_RE.search(lbl) or (is_outside_y and r"\text{ in }" in lbl):
+                clean_c = _clean_caption(lbl)
+                if bb.cy < cl_cy:
+                    top_captions.append((bb.x0, clean_c))
+                else:
+                    bot_captions.append((bb.x0, clean_c))
+                continue
             best_e = min(
                 edges,
-                key=lambda e: _point_to_segment_dist((bb.cx, bb.cy), e["arrow"].tail, e["arrow"].head),
+                key=lambda e: _point_to_arrow_dist((bb.cx, bb.cy), e["arrow"]),
             )
-            lbl = _format_token_latex(token_groups[ti])
             best_e["label"] = (best_e["label"] + " " + lbl).strip() if best_e["label"] else lbl
             best_e["label_count"] = best_e.get("label_count", 0) + 1
             a = best_e["arrow"]
@@ -971,8 +1228,6 @@ def parse_raster_diagram(doc: pymupdf.Document, image: RasterImage) -> RasterDia
 
         # Structural quality gate: reject provably corrupted raster-to-tikzcd graphs so they fall back
         # cleanly to exact vector-traced local PDF instead of emitting mathematically broken diagrams!
-        import re as _re
-
         _CAPTION_BLEED_RE = _re.compile(r"(?:Mo_\{rp\}|Morphisms|Objects|Dag\\mathrm\{Eval\}|Yoneda|edgeof|\\text\{ in \})")
         _SHREDDED_START_RE = _re.compile(r"^(?:\\times|\\to|\\circ|\\leftarrow|\)|\]|,)")
         for _r, _c, _bb, ntex in nodes:
@@ -1163,7 +1418,18 @@ def parse_raster_diagram(doc: pymupdf.Document, image: RasterImage) -> RasterDia
             for e in edges
         )
         cd_opt = "[column sep=huge]" if has_wide_horiz_label else ""
-        tikzcd_blocks.append(f"\\begin{{tikzcd}}{cd_opt}\n" + " \\\\\n".join(row_lines) + "\n\\end{tikzcd}")
+        cd_tex = f"\\begin{{tikzcd}}{cd_opt}\n" + " \\\\\n".join(row_lines) + "\n\\end{tikzcd}"
+        if top_captions or bot_captions:
+            arr_rows: list[str] = []
+            if top_captions:
+                top_s = " ".join(c for _, c in sorted(top_captions))
+                arr_rows.append(top_s)
+            arr_rows.append(cd_tex)
+            if bot_captions:
+                bot_s = " ".join(c for _, c in sorted(bot_captions))
+                arr_rows.append(bot_s)
+            cd_tex = "\\begin{array}{c}\n" + " \\\\[4pt]\n".join(arr_rows) + "\n\\end{array}"
+        tikzcd_blocks.append(cd_tex)
         total_nodes += len(nodes)
         total_edges += len(edges)
 

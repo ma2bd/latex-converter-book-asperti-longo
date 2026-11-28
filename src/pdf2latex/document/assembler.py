@@ -243,6 +243,9 @@ def _render_blocks_to_latex(
             close_env()
             env_key = str(blk.meta.get("env", "definition"))
             num = str(blk.meta.get("number", ""))
+            # Normalize missing-chapter-prefix 2-part headers (e.g. `1.2 Examples` in Ch. 3 -> `3.1.2`)
+            if re.match(r"^\d+\.\d+$", num) and chapter.number > 0:
+                num = f"{chapter.number}.{num}"
             env_type, display_name, lbl_prefix = _ENV_NORMALIZE.get(
                 env_key, ("remark", env_key.title(), "rem")
             )
@@ -270,7 +273,9 @@ def _render_blocks_to_latex(
                 out.append(f"\\label{{{lbl}}}")
             if blk.latex:
                 out.append(blk.latex)
-            if blk.has_qed or not is_formal:
+            nxt_blk = merged_blocks[bi + 1] if bi + 1 < len(merged_blocks) else None
+            keep_open_for_list = not is_formal and not blk.latex and nxt_blk is not None and nxt_blk.kind == "list_item"
+            if (blk.has_qed or not is_formal) and not keep_open_for_list:
                 out.append(f"\\end{{{tex_env}}}")
                 out.append("")
             else:
@@ -344,7 +349,7 @@ def _render_blocks_to_latex(
                 if open_env is not None and out and (
                     out[-1].startswith("\\begin{") or out[-1].startswith("\\label{")
                 ):
-                    out.append(r"\leavevmode")
+                    out.append(r"\leavevmode\nopagebreak")
                 if desired_list == "enumerate":
                     # If this enumeration starts at `2.` and the immediately preceding prose line
                     # contained an inline ` 1. ...` (e.g. Def 2.4.1.5 `bijective and 1. ...`), split
@@ -474,7 +479,9 @@ def _render_blocks_to_latex(
             close_list()
             if open_env in ("bookformal", "definition", "proposition", "lemma", "theorem", "corollary") and not blk.is_italic_body:
                 close_env()
-            elif open_env is not None and (open_env.endswith("*") or open_env == "bookunnumbered"):
+            elif open_env is not None and (
+                open_env.endswith("*") or open_env in ("bookunnumbered", "bookremark", "example", "exercise", "remark")
+            ):
                 close_env()
             out.append(blk.latex)
             out.append("")
