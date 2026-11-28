@@ -1,6 +1,6 @@
 # pdf2latex — Deterministic PDF-to-LaTeX Reconstruction for *Categories, Types, and Structures*
 
-A deterministic, reproducible, open-source conversion pipeline that reconstructs clean, editable LaTeX source files from the original PDF of:
+A reproducible, open-source, experimental conversion pipeline that reconstructs clean, editable LaTeX source files from the original PDF of:
 
 > **Categories, Types, and Structures: An Introduction to Category Theory for the Working Computer Scientist**  
 > Andrea Asperti and Giuseppe Longo (MIT Press, 1991)

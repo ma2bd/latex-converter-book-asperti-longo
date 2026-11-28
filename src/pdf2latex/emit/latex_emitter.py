@@ -248,7 +248,12 @@ def _build_titlepage_tex(book: AssembledBook) -> str:
             r"meant to be distributed."
         )
     lines.append(r"\begin{center}")
-    lines.append(r"\parbox{0.86\textwidth}{\centering\small\itshape\color{ErrataRed} " + cover_note + r"}")
+    lines.append(
+        r"\begingroup\setlength{\fboxsep}{9pt}\setlength{\fboxrule}{0.9pt}"
+        r"\fcolorbox{ErrataRed}{white}{\parbox{0.86\textwidth}{\centering\normalsize\bfseries\color{ErrataRed} "
+        + cover_note
+        + r"}}\endgroup"
+    )
     lines.append(r"\end{center}")
     lines.append(r"\end{titlepage}")
     return "\n".join(lines)

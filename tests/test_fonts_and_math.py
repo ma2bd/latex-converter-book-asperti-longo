@@ -468,7 +468,8 @@ def test_errata_application_and_red_cover_note() -> None:
     )
     book_with = AssembledBook(title_lines=[tp_block], apply_errata=True)
     tp_with = _build_titlepage_tex(book_with)
-    assert r"\color{ErrataRed}" in tp_with
+    assert r"\fcolorbox{ErrataRed}{white}" in tp_with
+    assert r"\normalsize\bfseries\color{ErrataRed}" in tp_with
     assert "IMPORTANT: This experimental" in tp_with
     assert "not meant to be distributed" in tp_with
     assert "Corrections to suspected errata are highlighted in red." in tp_with
