@@ -55,7 +55,7 @@ _MATH_IDENTIFIERS = {
     "id", "Id", "dom", "cod", "Ob", "Mor", "Hom", "eval", "fst", "snd", "cur", "app",
     "proj", "sup", "inf", "min", "max", "div", "nil", "cons", "push", "swap", "ex",
     "nf", "FV", "Tp", "Term", "DOM", "COD", "COMP", "ID", "PROJ", "PR", "EN", "ER",
-    "assoc", "exch", "ins",
+    "assoc", "exch", "ins", "inc",
 }
 
 
@@ -1038,6 +1038,9 @@ def parse_mixed_line(
                         is_math[idx] = True
                 elif a.text in (":", ",", ";", "/", "-", "*", "|"):
                     if p_math and n_math:
+                        is_math[idx] = True
+                    elif a.text == "-" and n_math and p_idx >= 0 and atoms[p_idx].text in ("(", "[", ",", "="):
+                        # Unary minus before a math atom inside parens/brackets (e.g. `g(-n)`)
                         is_math[idx] = True
                     elif a.text == ":" and p_math and n_idx < len(atoms) and atoms[n_idx].kind in ("word", "math"):
                         # e.g. `f: a -> b` where `f` is math and `:` immediately follows
