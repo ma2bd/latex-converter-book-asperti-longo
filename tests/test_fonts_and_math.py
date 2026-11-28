@@ -103,6 +103,9 @@ def test_idiomatic_transformations() -> None:
         r"\begin{definition}",
         r"A \textbf{pullback} in $\mathbf{C}$ has $\mathrm{id}_{a}$, $\{\langle x,y\rangle /x\in A,y\in B\}$, $\{X/R\}$, $\{[N/x]M\}$, $g(-n)=\setminus g(n)$, $f:a\to b$ and $\delta\circ!\mathrm{fst}$, i. e. a morphism, e. g. an arrow.",
         r"\end{definition}",
+        r"\begin{remark*}",
+        r"An \textbf{admissible family} is \textbf{not} a \textbf{pPO} category.",
+        r"\end{remark*}",
         r"\begin{tikzcd}",
         r"  a \arrow[r, \"{f\circ g}\"] & b",
         r"\end{tikzcd}",
@@ -113,6 +116,9 @@ def test_idiomatic_transformations() -> None:
     ]
     out = "\n".join(idiomatic_transform_lines(lines))
     assert r"\defined{pullback}\index{pullback}" in out
+    assert r"\defined{admissible family}\index{admissible family}" in out
+    assert r"\textbf{not}" in out
+    assert r"\textbf{pPO}" in out
     assert r"in~$\cat{C}$" in out
     assert r"\id_{a}" in out
     assert r"\{\langle x,y\rangle \mid x\in A,y\in B\}" in out
@@ -329,7 +335,7 @@ def test_parenthetical_math_remark_not_glued_to_variable() -> None:
     assert "$b$ $(a<b)$" in out or "$b$ ($a<b$)" in out
     assert "$b(a<b)$" not in out
 
-    # Also test parenthetical bold notation remark without a relation, e.g. `of b (Ret) is`
+    # Also test parenthetical bold notation remark without a relation, e.g. `of b (Ret_b)` is
     gs2 = []
     cx = 58.0
     for idx, ch in enumerate("of b (C) is"):
@@ -356,6 +362,21 @@ def test_parenthetical_math_remark_not_glued_to_variable() -> None:
     segs2, _ = parse_mixed_line(ln2, profile)
     out2 = serialize_mixed_segments(segs2)
     assert r"\mathbf{b}(\mathbf{C})" not in out2
+
+    # Math operators inside function calls (`g(min{x,y})`, `G(fst)`) must stay glued in one math span
+    gs3 = []
+    cx = 58.0
+    for idx, ch in enumerate("set f(x,y) = g(min{x,y}) and G(fst)"):
+        w = 5.5 if ch != " " else 3.2
+        gs3.append(
+            Glyph(f"p001_op{idx}", 1, ch, ord(ch), "Times-Roman", 12.0, 0, BBox(cx, 90.0, cx + w, 102.0), cx, 100.0, 0, idx)
+        )
+        cx += w
+    ln3 = build_visual_lines(gs3, page=1, profile=profile)[0]
+    segs3, _ = parse_mixed_line(ln3, profile)
+    out3 = serialize_mixed_segments(segs3)
+    assert r"$f(x,y)=g(\mathrm{min}\{x,y\})$" in out3
+    assert r"$G(\mathrm{fst})$" in out3
 
 
 def test_short_continuation_and_justified_rhs_are_display_math() -> None:

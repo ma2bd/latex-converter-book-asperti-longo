@@ -75,12 +75,16 @@ class AssembledBook:
 
 
 def _should_merge_cross_page(prev: LayoutBlock, nxt: LayoutBlock) -> bool:
-    """Return True if two adjacent paragraphs across a page boundary are a single broken paragraph."""
-    if prev.kind != "paragraph" or nxt.kind != "paragraph":
+    """Return True if two adjacent blocks across a page boundary are a single broken paragraph
+    (including unnumbered remarks/examples/exercises, theorem statements, proofs, or list items
+    that break mid-sentence across a page turn)."""
+    if prev.kind not in ("paragraph", "unnumbered_env", "theorem_start", "proof_start", "list_item") or nxt.kind != "paragraph":
         return False
     if nxt.page != prev.page + 1:
         return False
-    if prev.has_qed:
+    if prev.has_qed or not prev.latex.strip():
+        return False
+    if prev.kind == "theorem_start" and prev.is_italic_body != nxt.is_italic_body:
         return False
     p_raw = prev.raw_text.rstrip()
     n_raw = nxt.raw_text.lstrip()
@@ -90,6 +94,10 @@ def _should_merge_cross_page(prev: LayoutBlock, nxt: LayoutBlock) -> bool:
     nxt_x0 = float(nxt.meta.get("x0", 57.0))
     if p_raw[-1] in ".?!:" and nxt_x0 >= 68.0:
         return False
+    # For non-paragraph containers (remark*, example*, etc.), require an actual mid-sentence break
+    # so a new post-remark paragraph starting on the next page is never pulled inside the remark.
+    if prev.kind != "paragraph":
+        return p_raw[-1] not in ".?!:" and nxt_x0 < 68.0
     # If previous did not end with sentence terminator, or next starts with lowercase letter at left margin
     if p_raw[-1] not in ".?!:" and nxt_x0 < 68.0:
         return True

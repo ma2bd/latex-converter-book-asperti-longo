@@ -47,6 +47,10 @@ _MATH_OPERATOR_MACROS = {
     "Hom": r"\Hom",
     "Nat": r"\Nat",
     "Funct": r"\Funct",
+    "min": r"\min",
+    "max": r"\max",
+    "sup": r"\sup",
+    "inf": r"\inf",
 }
 
 
@@ -206,13 +210,11 @@ def _idiomatic_math_expr(expr: str) -> str:
         name = m.group(1)
         macro = _MATH_OPERATOR_MACROS.get(name)
         if macro:
-            return macro
+            nxt_is_alpha = m.end() < len(s) and s[m.end()].isalpha()
+            return macro + (" " if nxt_is_alpha else "")
         return m.group(0)
 
     s = re.sub(r"\\mathrm\{([A-Za-z]+)\}", repl_op, s)
-    # Ensure a space after newly inserted macros when immediately followed by a letter (e.g. `\id a`)
-    for macro in _MATH_OPERATOR_MACROS.values():
-        s = re.sub(re.escape(macro) + r"(?=[A-Za-z])", lambda _, mc=macro: mc + " ", s)
 
     # 3. `\cup_{...}` -> `\bigcup_{...}` and `\cap_{...}` -> `\bigcap_{...}`
     s = re.sub(r"\\cup(?=_\{)", r"\\bigcup", s)
@@ -265,8 +267,22 @@ def _sanitize_index_key(term: str) -> str:
     return plain.lower()
 
 
-def _promote_defined_terms(line: str) -> str:
-    """Inside definition environments, convert bold defined phrases (`\\textbf{pullback}`) into `\\defined{pullback}`."""
+_NON_TERM_BOLD_WORDS = {
+    "not", "only", "never", "always", "every", "both", "same", "also", "very", "just",
+    "more", "less", "most", "some", "such", "this", "that", "these", "those", "here",
+    "there", "then", "well", "still", "even", "each", "note", "proof", "hint", "example",
+    "remark", "case", "step", "part", "fact", "out", "in", "on", "of", "to", "for",
+    "and", "or", "if", "iff", "true", "false", "before", "after",
+}
+
+
+def _promote_defined_terms(line: str, *, strict_prose: bool = False) -> str:
+    """Convert bold defined phrases (`\\textbf{pullback}`, `\\textbf{admissible family}`) into
+    `\\defined{...}\\index{...}` (typeset with `\\emph` and indexed).
+
+    When `strict_prose=True` (outside `definition` environments), skip uppercase category/header
+    tokens, punctuation-terminated labels, and plain emphasis adverbs like `\\textbf{not}`.
+    """
     def repl(m: re.Match[str]) -> str:
         inner = m.group(1).strip()
         # Normalize bold semantic interpretation brackets `\textbf{[ ]}` -> `$[\,]$` (never slanted `\emph{[ ]}`)
@@ -280,9 +296,18 @@ def _promote_defined_terms(line: str) -> str:
         # Skip non-alphabetic notation, single-letter names, math-only bold, or very long sentences
         if not inner or len(inner) < 3 or len(inner) > 45 or "$" in inner or "\\" in inner or not any(c.isalpha() for c in inner):
             return m.group(0)
-        # Skip known category names like `\textbf{Set}`, `\textbf{Cat}`, `\textbf{EN}`
-        if inner in _CAT_MACRO_NAMES:
-            return f"{lead_hyph}$\\cat{{{inner}}}$"
+        # Skip known category names like `\textbf{Set}`, `\textbf{Cat}`, `\textbf{EN}`, `\textbf{pPO}`
+        if inner in _CAT_MACRO_NAMES or (len(inner) >= 2 and inner[0] == "p" and inner[1].isupper()):
+            return f"{lead_hyph}$\\cat{{{inner}}}$" if inner in _CAT_MACRO_NAMES else m.group(0)
+        if strict_prose:
+            # Outside formal definitions, only promote lowercase defined terms (not headings, category
+            # acronyms like `CPOS`/`FIL`, punctuation-ending labels like `out:`, or emphasis words like `not`)
+            if not inner[0].islower() or inner[-1] in ".:;!?":
+                return m.group(0)
+            if len(inner) < 4 or inner.lower() in _NON_TERM_BOLD_WORDS:
+                return m.group(0)
+            if inner.isupper() or any(tok.isupper() and len(tok) >= 2 for tok in inner.split()):
+                return m.group(0)
         idx_key = _sanitize_index_key(inner)
         if not idx_key or len(idx_key) < 3:
             return f"{lead_hyph}\\emph{{{inner}}}"
@@ -518,9 +543,15 @@ def idiomatic_transform_lines(lines: list[str]) -> list[str]:
         if in_tikzcd:
             # In tikz-cd, apply semantic operator/category macros without inserting `\colon`
             s = re.sub(r"\\mathbf\{([A-Za-z]+)\}", lambda m: f"\\cat{{{m.group(1)}}}" if m.group(1) in _CAT_MACRO_NAMES else m.group(0), ln)
-            s = re.sub(r"\\mathrm\{([A-Za-z]+)\}", lambda m: _MATH_OPERATOR_MACROS.get(m.group(1), m.group(0)), s)
-            for macro in _MATH_OPERATOR_MACROS.values():
-                s = re.sub(re.escape(macro) + r"(?=[A-Za-z])", lambda _, mc=macro: mc + " ", s)
+            s = re.sub(
+                r"\\mathrm\{([A-Za-z]+)\}",
+                lambda m: (
+                    _MATH_OPERATOR_MACROS[m.group(1)] + (" " if m.end() < len(m.string) and m.string[m.end()].isalpha() else "")
+                    if m.group(1) in _MATH_OPERATOR_MACROS
+                    else m.group(0)
+                ),
+                s,
+            )
             # In tikz-cd arrow labels (\scriptstyle), TeX suppresses \medmuskip around \circ; add explicit \, spacing
             if r"\arrow[" in s and r"\circ" in s:
                 s = re.sub(r"(?<!\\,)\\circ(?!\\,)", lambda _: r"\,\circ\,", s)
@@ -564,7 +595,7 @@ def idiomatic_transform_lines(lines: list[str]) -> list[str]:
                 p = re.sub(r"\\textbf\{([CD])x([CD])\}", lambda m: f"$\\cat{{{m.group(1)}}}\\times\\cat{{{m.group(2)}}}$", seg)
                 p = re.sub(r"\b([CD])x([CD])\b", lambda m: f"$\\cat{{{m.group(1)}}}\\times\\cat{{{m.group(2)}}}$", p)
                 p = re.sub(r"\b([UX])x\1\b", lambda m: f"${m.group(1)}\\times {m.group(1)}$", p)
-                p = _promote_defined_terms(p) if (in_definition and not in_tabular) else p
+                p = _promote_defined_terms(p, strict_prose=not in_definition) if not in_tabular else p
                 p = re.sub(r"\\textbf\{\[\s*\]\}", lambda _: r"$[\,]$", p)
                 p = re.sub(r"\bi\.\s*e\.", r"\\ie{}", p)
                 p = re.sub(r"\be\.\s*g\.", r"\\eg{}", p)

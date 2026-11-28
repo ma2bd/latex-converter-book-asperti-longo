@@ -1192,7 +1192,7 @@ def analyze_page_layout(
                     y1=bb.y1,
                     bbox=bb,
                     latex=body_tex,
-                    raw_text=txt,
+                    raw_text=" ".join(bl.stripped_text for bl in body_lines),
                     meta=meta_d,
                     has_qed=has_qed,
                     is_italic_body=body_lines[-1].is_mostly_italic,
@@ -1217,7 +1217,7 @@ def analyze_page_layout(
                     y1=bb.y1,
                     bbox=bb,
                     latex=body_tex,
-                    raw_text=txt,
+                    raw_text=" ".join(bl.stripped_text for bl in body_lines),
                     has_qed=has_qed,
                 )
             )
@@ -1241,7 +1241,7 @@ def analyze_page_layout(
                     y1=bb.y1,
                     bbox=bb,
                     latex=body_tex,
-                    raw_text=txt,
+                    raw_text=" ".join(bl.stripped_text for bl in body_lines),
                     meta={"env": env_name.lower(), "title": env_name},
                     has_qed=has_qed,
                 )
@@ -1567,7 +1567,16 @@ def _collect_paragraph_lines(
         if _split_leadin_before_continuation_eq(nxt, nxt2) is not None:
             break
         if nxt.baseline_y - group[-1].baseline_y > profile.paragraph_gap_threshold:
-            break
+            # Tall math/subscripts can push a wrapped mid-sentence continuation 1–3pt past the nominal gap
+            cur_t = group[-1].stripped_text
+            if not (
+                nxt.baseline_y - group[-1].baseline_y <= profile.paragraph_gap_threshold + 4.0
+                and nxt.x0 < 66.0
+                and cur_t
+                and cur_t[-1] not in ".?!:"
+                and ntxt[0].islower()
+            ):
+                break
         # Paragraph first-line indent check (Word indents new paragraphs at x0 >= 71pt vs left margin ~57pt)
         if nxt.x0 >= 70.0 and group[-1].x0 < 66.0 and not is_list_item:
             break

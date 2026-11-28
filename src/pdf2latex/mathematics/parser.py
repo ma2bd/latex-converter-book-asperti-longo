@@ -1385,11 +1385,27 @@ def _is_math_candidate_word(atom: _Atom, prev_a: _Atom | None, next_a: _Atom | N
             return True
         return False
 
-    # Known short math identifiers (`id`, `dom`, `cod`, `fst`, `snd`, `eval`, `Ob`, `Mor`, etc.)
+    # Known short math identifiers (`id`, `dom`, `cod`, `fst`, `snd`, `eval`, `min`, `max`, `Ob`, `Mor`, etc.)
     if w in _MATH_IDENTIFIERS:
         if (prev_a and prev_a.force_math) or (next_a and next_a.force_math):
             return True
-        if next_a and next_a.text in ("(", "[", ":"):
+        if next_a and next_a.text in ("(", "[", "{", ":"):
+            return True
+        if (
+            prev_a
+            and prev_a.text in ("(", "[", ",")
+            and next_a
+            and (
+                next_a.text in (")", "]", ",", "{", "[")
+                or (
+                    next_a.kind == "word"
+                    and len(next_a.text) == 1
+                    and next_a.text.isalpha()
+                    and next_a.text not in ("a", "A", "I")
+                )
+            )
+            and w not in ("ex", "swap", "push", "cons", "inc", "ins")
+        ):
             return True
 
     return False

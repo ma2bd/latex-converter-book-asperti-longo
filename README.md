@@ -195,13 +195,13 @@ Verified against `inputs/book.pdf` (SHA-256 `24d6d859...8baf0`):
 |---|---|
 | Source pages processed | `300 / 300` |
 | Source glyph disposition accounting | `590,445 / 590,445` accounted (`545,731` emitted, `3,735` combined, `40,979` intentionally excluded; **`0` pending, `0` unresolved**) |
-| Document structure | Front matter, Parts I–II, `12` chapters, `62` sections, `443` theorem-like environments (`amsthm`), `116` proofs, `165` BibTeX entries (`84` `\citet` links), `214` indexed defined terms (`makeindex`), `99` inference rules (`80` `mathpar`), `2` multi-column tables |
-| Semantic idiomatic upgrades | `275` `\cref`/`\Cref` links, `2,146` `\cat{...}`, `767` `\id`, `1,340` `\colon`, `237` `align*` derivations |
+| Document structure | Front matter, Parts I–II, `12` chapters, `62` sections, `443` theorem-like environments (`amsthm`), `116` proofs, `165` BibTeX entries (`84` `\citet` links), `401` indexed defined terms (`makeindex`), `99` inference rules (`80` `mathpar`), `2` multi-column tables |
+| Semantic idiomatic upgrades | `275` `\cref`/`\Cref` links, `2,324` `\cat{...}`, `818` `\id`, `1,347` `\colon`, `237` `align*` derivations |
 | Semantic vector diagrams (`tikz-cd`) | `11 / 11` reconstructed |
 | Semantic 1-bit raster diagrams (`tikz-cd`) | `127 / 130` reconstructed deterministically from QuickDraw 72-dpi bitmaps |
 | Diagram local vector fallbacks | `3 / 130` (`p141_i01` 2-cell cube, `p165_i01` double 3D cube, `p239_i01` textless 3-line fan; reported separately) |
 | Representative benchmark | `20 / 20` pages passed |
-| LaTeX compilation (`pdflatex` + `bibtex` + `makeindex`) | Exit `0`, `237` pages, `0` errors, `0` missing characters, `0` undefined references (both `--style idiomatic` and `--style faithful`) |
+| LaTeX compilation (`pdflatex` + `bibtex` + `makeindex`) | Exit `0`, `239` pages, `0` errors, `0` missing characters, `0` undefined references (both `--style idiomatic` and `--style faithful`) |
 | Byte-for-byte determinism | `identical=True` across all `21` generated files |
 | Synthetic & unit test suite (`pytest`) | `17 / 17` passed |
 
