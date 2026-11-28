@@ -934,9 +934,124 @@ def parse_raster_diagram(doc: pymupdf.Document, image: RasterImage) -> RasterDia
             best_e["swap"] = (vx * wy - vy * wx) > 0
 
         # Serialize cluster to tikz-cd
+        # First detect canonical globular 2-cell natural-transformation patterns:
+        # two parallel horizontal unlabeled edges `(r, c_src) => (r, c_src + 2)` crossed vertically by
+        # a single isolated edge `(r - 1, c_src + 1) --(label)--> (r + 1, c_src + 1)` (e.g. whiskering /
+        # horizontal composition of natural transformations F => G). Emit standard Mac Lane / Riehl
+        # curved functor arrows + `Rightarrow` 2-cell!
         max_r = max(n[0] for n in nodes)
         max_c = max(n[1] for n in nodes)
         grid = {(n[0], n[1]): ni for ni, n in enumerate(nodes)}
+        in_deg: dict[int, int] = {ni: 0 for ni in range(len(nodes))}
+        out_deg: dict[int, int] = {ni: 0 for ni in range(len(nodes))}
+        for e in edges:
+            out_deg[e["src"]] += 1
+            in_deg[e["dst"]] += 1
+
+        globular_cells: dict[tuple[int, int], tuple[str, str, str, int, int, int]] = {}
+        consumed_2cell_nodes: set[int] = set()
+        consumed_2cell_edges: set[int] = set()
+        # Group parallel unlabeled horizontal edges (dr == 0, dc == 2)
+        pair_edges: dict[tuple[int, int], list[int]] = {}
+        for ei, e in enumerate(edges):
+            sr, sc = nodes[e["src"]][0], nodes[e["src"]][1]
+            dr = nodes[e["dst"]][0] - sr
+            dc = nodes[e["dst"]][1] - sc
+            if dr == 0 and dc == 2 and not e["label"] and e["shift"]:
+                pair_edges.setdefault((e["src"], e["dst"]), []).append(ei)
+
+        for (src_ni, dst_ni), eidxs in pair_edges.items():
+            if len(eidxs) != 2:
+                continue
+            r_mid, c_src = nodes[src_ni][0], nodes[src_ni][1]
+            c_mid = c_src + 1
+            top_ni = grid.get((r_mid - 1, c_mid))
+            bot_ni = grid.get((r_mid + 1, c_mid))
+            if top_ni is None or bot_ni is None:
+                continue
+            if in_deg[top_ni] != 0 or out_deg[top_ni] != 1 or in_deg[bot_ni] != 1 or out_deg[bot_ni] != 0:
+                continue
+            # Find the single vertical edge top_ni -> bot_ni
+            v_ei = next((ei for ei, e in enumerate(edges) if e["src"] == top_ni and e["dst"] == bot_ni), None)
+            if v_ei is None:
+                continue
+            globular_cells[(src_ni, dst_ni)] = (
+                nodes[top_ni][3],
+                nodes[bot_ni][3],
+                edges[v_ei]["label"],
+                top_ni,
+                bot_ni,
+                v_ei,
+            )
+            consumed_2cell_nodes.update((top_ni, bot_ni))
+            consumed_2cell_edges.add(v_ei)
+            consumed_2cell_edges.update(eidxs)
+
+        if globular_cells:
+            # Keep only active rows and columns (dropping top/bot label rows & empty midpoint columns)
+            active_nodes = [ni for ni in range(len(nodes)) if ni not in consumed_2cell_nodes]
+            active_rows = sorted({nodes[ni][0] for ni in active_nodes})
+            active_cols = sorted({nodes[ni][1] for ni in active_nodes})
+            r_map = {r: idx for idx, r in enumerate(active_rows)}
+            c_map = {c: idx for idx, c in enumerate(active_cols)}
+            new_grid = {(r_map[nodes[ni][0]], c_map[nodes[ni][1]]): ni for ni in active_nodes}
+            outgoing_rem: dict[int, list[dict]] = {}
+            for ei, e in enumerate(edges):
+                if ei not in consumed_2cell_edges:
+                    outgoing_rem.setdefault(e["src"], []).append(e)
+            glob_by_src: dict[int, list[tuple[int, str, str, str]]] = {}
+            for (s_ni, d_ni), (top_lbl, bot_lbl, cell_lbl, _, _, _) in sorted(
+                globular_cells.items(), key=lambda kv: nodes[kv[0][0]][1]
+            ):
+                glob_by_src.setdefault(s_ni, []).append((d_ni, top_lbl, bot_lbl, cell_lbl))
+
+            two_cell_arrows: list[str] = []
+            cell_counter = 0
+            row_lines: list[str] = []
+            for r in range(len(active_rows)):
+                cells: list[str] = []
+                for c in range(len(active_cols)):
+                    ni = new_grid.get((r, c))
+                    if ni is None:
+                        cells.append("")
+                        continue
+                    node_tex = nodes[ni][3]
+                    if node_tex.startswith("["):
+                        node_tex = "{" + node_tex + "}"
+                    parts = [node_tex]
+                    for e in outgoing_rem.get(ni, []):
+                        dr = r_map[nodes[e["dst"]][0]] - r
+                        dc = c_map[nodes[e["dst"]][1]] - c
+                        dir_s = ("d" * dr if dr > 0 else "u" * (-dr)) + ("r" * dc if dc > 0 else "l" * (-dc))
+                        if not dir_s:
+                            continue
+                        opts = [dir_s]
+                        if e["label"]:
+                            swap = "'" if e["swap"] else ""
+                            opts.append(f'"{{{e["label"]}}}"{swap}')
+                        parts.append("\\arrow[" + ", ".join(opts) + "]")
+                    for d_ni, top_lbl, bot_lbl, cell_lbl in glob_by_src.get(ni, []):
+                        cell_counter += 1
+                        dc = c_map[nodes[d_ni][1]] - c
+                        dir_s = "r" * dc if dc > 0 else "l" * (-dc)
+                        u_name = f"U{cell_counter}"
+                        d_name = f"D{cell_counter}"
+                        parts.append(f'\\arrow[{dir_s}, bend left=42, "{{{top_lbl}}}", ""{{name={u_name}, below}}]')
+                        parts.append(f'\\arrow[{dir_s}, bend right=42, "{{{bot_lbl}}}"\', ""{{name={d_name}, above}}]')
+                        lbl_opt = f', "{{{cell_lbl}}}"' if cell_lbl else ""
+                        two_cell_arrows.append(
+                            f"  \\arrow[Rightarrow, from={u_name}, to={d_name}, shorten <=2pt, shorten >=2pt{lbl_opt}]"
+                        )
+                    cells.append(" ".join(parts))
+                row_lines.append("  " + " & ".join(cells))
+            body_cd = " \\\\\n".join(row_lines)
+            if two_cell_arrows:
+                body_cd += "\n" + "\n".join(two_cell_arrows)
+            tikzcd_blocks.append(f"\\begin{{tikzcd}}[column sep=large]\n{body_cd}\n\\end{{tikzcd}}")
+            total_nodes += len(active_nodes)
+            total_edges += len(edges)
+            continue
+
         outgoing: dict[int, list[dict]] = {}
         for e in edges:
             outgoing.setdefault(e["src"], []).append(e)
