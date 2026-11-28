@@ -333,3 +333,19 @@ def test_short_continuation_and_justified_rhs_are_display_math() -> None:
     assert _is_display_math_line(make_ln("= a")) is True
     assert _is_display_math_line(make_ln("= Kx")) is True
     assert _is_display_math_line(make_ln("= T(f)     since T is a functor")) is True
+
+
+def test_unshifted_degree_symbol_becomes_lifting_superscript() -> None:
+    from pdf2latex.geometry import build_visual_lines
+    from pdf2latex.mathematics import parse_mixed_line, serialize_mixed_segments
+    from pdf2latex.profile import load_profile
+
+    profile = load_profile()
+    # Unshifted Symbol U+00B0 attached to `a` -> `$a^{\circ}$` (lifting), while +3pt shifted `°` -> `\circ`
+    gs = [
+        Glyph("p1_1", 1, "a", ord("a"), "Times-Roman", 12.0, 0, BBox(58, 90, 64, 102), 58, 100.0, 0, 1),
+        Glyph("p1_2", 1, "\u00b0", 0x00B0, "Symbol", 12.0, 0, BBox(64, 90, 69, 102), 64, 100.0, 0, 2),
+    ]
+    ln = build_visual_lines(gs, page=1, profile=profile)[0]
+    segs, _ = parse_mixed_line(ln, profile)
+    assert serialize_mixed_segments(segs) == r"$a^{\circ}$"

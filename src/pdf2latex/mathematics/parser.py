@@ -1236,7 +1236,26 @@ def parse_mixed_line(
                         if gap_w >= 5.5 and prev_last not in _OP_NO_WIDE_GAP and nxt_first not in _OP_NO_WIDE_GAP and nxt_first not in ")]},.;:":
                             math_nodes.append(SymbolNode(r"\,", kind="space"))
                 else:
-                    if a.node is not None:
+                    # Unshifted Symbol degree sign `°` (U+00B0 at main baseline, immediately attached to
+                    # preceding operand with no space) is unary lifting `a^{\circ}` (whereas composition `\circ`
+                    # is shifted +3pt down and space-separated).
+                    is_unary_lifting = (
+                        len(a.glyphs) == 1
+                        and a.glyphs[0].codepoint == 0x00B0
+                        and abs(a.glyphs[0].baseline_y - line.baseline_y) <= 1.2
+                        and bool(math_nodes)
+                        and j > i
+                        and atoms[j - 1].kind != "space"
+                    )
+                    if is_unary_lifting:
+                        sup_circ = SymbolNode(r"\circ", kind="operator", glyph_ids=[a.glyphs[0].glyph_id])
+                        a.glyphs[0].mark(Disposition.EMITTED, "math_glyph")
+                        prev_nd = math_nodes[-1]
+                        if isinstance(prev_nd, ScriptNode) and prev_nd.sup is None:
+                            prev_nd.sup = sup_circ
+                        else:
+                            math_nodes[-1] = ScriptNode(base=prev_nd, sup=sup_circ)
+                    elif a.node is not None:
                         math_nodes.append(a.node)
                     else:
                         lgs = [LineGlyph(g, ScriptRole.MAIN, 0.0) for g in a.glyphs]
