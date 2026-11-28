@@ -1542,9 +1542,22 @@ def _collect_paragraph_lines(
         # Stop at headings, theorems, proofs, unnumbered envs, display math, or big vertical gaps
         if nxt.dominant_size >= 13.5:
             break
-        if _CHAPTER_RE.match(ntxt) or _SECTION_RE.match(ntxt) or _SUBSECTION_RE.match(ntxt):
+        nxt_is_bold = bool(nxt.items and nxt.items[0].glyph.is_bold)
+        if _CHAPTER_RE.match(ntxt) and nxt_is_bold:
             break
-        if (_NUMBERED_THEOREM_RE.match(ntxt) or _NAMED_THEOREM_RE.match(ntxt) or _PROOF_RE.match(ntxt) or _UNNUMBERED_ENV_RE.match(ntxt)) and nxt.items and nxt.items[0].glyph.is_bold:
+        if _SECTION_RE.match(ntxt) or _SUBSECTION_RE.match(ntxt):
+            if nxt_is_bold:
+                break
+            # Non-bold hierarchical outline items (e.g. `1.1. The left upper sequent...`, `2.1.1. ...`)
+            # always carry a trailing period after the number and either are indented or follow a
+            # completed sentence; do NOT split wrapped mid-sentence cross-references like `...in \n 8.3.4 ...`
+            # or `...definition \n 7.1.6.`.
+            prev_t = group[-1].stripped_text
+            if re.match(r"^\d+\.\d+(?:\.\d+)?\.\s+", ntxt) and (
+                nxt.x0 >= 70.0 or (bool(prev_t) and prev_t[-1] in ".?!:")
+            ):
+                break
+        if (_NUMBERED_THEOREM_RE.match(ntxt) or _NAMED_THEOREM_RE.match(ntxt) or _PROOF_RE.match(ntxt) or _UNNUMBERED_ENV_RE.match(ntxt)) and nxt_is_bold:
             break
         if stop_on_list and _is_valid_list_item(nxt, group[-1]):
             break

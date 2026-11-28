@@ -268,6 +268,32 @@ def test_list_item_stops_before_outdented_paragraph() -> None:
     assert len(grp) == 1
     assert next_i == 1
 
+    # Wrapped mid-sentence cross-references starting with `8.3.4 ` or `7.1.6. ` must NOT split a paragraph
+    wrapped_ref = [
+        make_line("every inference rule of the calculus in", x0=57.0, y=100.0),
+        make_line("8.3.4 a respective semantic rule.", x0=57.0, y=118.0),
+    ]
+    grp_ref, next_ref, _, _ = _collect_paragraph_lines(wrapped_ref, 0, set(), load_profile())
+    assert len(grp_ref) == 2
+    assert next_ref == 2
+
+    wrapped_ref_dot = [
+        make_line("satisfies equation ii in definition", x0=57.0, y=100.0),
+        make_line("7.1.6. For any f we have the result.", x0=57.0, y=118.0),
+    ]
+    grp_dot, next_dot, _, _ = _collect_paragraph_lines(wrapped_ref_dot, 0, set(), load_profile())
+    assert len(grp_dot) == 2
+    assert next_dot == 2
+
+    # Genuine hierarchical outline sub-items after a completed sentence MUST still start a new paragraph
+    outline_items = [
+        make_line("We distinguish two cases.", x0=57.0, y=100.0),
+        make_line("1.1. The left upper sequent is initial.", x0=57.0, y=118.0),
+    ]
+    grp_out, next_out, _, _ = _collect_paragraph_lines(outline_items, 0, set(), load_profile())
+    assert len(grp_out) == 1
+    assert next_out == 1
+
 
 def test_parenthetical_math_remark_not_glued_to_variable() -> None:
     from pdf2latex.geometry import build_visual_lines
