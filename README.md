@@ -176,8 +176,7 @@ validate/     100% glyph disposition accounting, syntax/structure checks, 2-pass
 ├── requirements.lock
 ├── LICENSE / NOTICE
 ├── docs/
-│   ├── technical_report.md   # Forensic analysis of the source PDF
-│   └── progress_log.md       # Engineering decisions and measured results
+│   └── technical_report.md   # Forensic analysis of the source PDF & pipeline architecture
 ├── profiles/
 │   └── categories-types-structures/
 │       ├── profile.yaml      # Typography & layout parameters
@@ -204,13 +203,13 @@ Verified against `inputs/book.pdf` (SHA-256 `24d6d859...8baf0`):
 | Semantic 1-bit raster diagrams (`tikz-cd`) | `129 / 130` reconstructed deterministically from QuickDraw 72-dpi bitmaps |
 | Diagram local vector fallbacks | `1 / 130` (textless 3-line fan on source p. 239; reported separately) |
 | Representative benchmark | `20 / 20` pages passed |
-| LaTeX compilation (`pdflatex` + `bibtex` + `makeindex`) | Exit `0`, `240` pages, `0` errors, `0` missing characters, `0` undefined references (both `--style idiomatic` and `--style faithful`) |
+| LaTeX compilation (`pdflatex` + `bibtex` + `makeindex`) | Exit `0`, `239` pages, `0` errors, `0` missing characters, `0` undefined references (both `--style idiomatic` and `--style faithful`) |
 | Byte-for-byte determinism | `identical=True` across all `19` generated files |
-| Synthetic & unit test suite (`pytest`) | `9 / 9` passed |
+| Synthetic & unit test suite (`pytest`) | `14 / 14` passed |
 
 ## Known Limitations
 
 - **1 non-commutative raster figure (source p. 239)**: A textless 3-line fan figure with no labeled nodes or arrows is emitted as a deterministic local vector PDF fallback (`diagrams/fallback_p239_i01.pdf`) and reported separately from semantic `tikz-cd` reconstructions.
 - **Dense raster diagrams & inline notation edge cases**: A few very dense 72-dpi multi-arrow diagrams (e.g., complex cone/colimit diagrams with overlapping labels) or dense inline expressions may benefit from targeted geometric refinements while remaining editable `tikz-cd` / LaTeX source.
 
-See [docs/technical_report.md](docs/technical_report.md) and [docs/progress_log.md](docs/progress_log.md) for full technical details.
+See [docs/technical_report.md](docs/technical_report.md) for the full forensic analysis of the source PDF and pipeline architecture.

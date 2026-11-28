@@ -67,7 +67,7 @@ Classification of every vector drawing in the 300-page PDF yields exactly four c
    - **2 long stroked horizontal bars** (pp. 89, 90) serving as inference-rule bars alongside underscore-based inference bars (`_____`) found throughout Chapters 4.4, 8.3–8.4, and 11.1.
 
 ### Raster Images (`130` images across `81` pages)
-There are `130` 1-bit monochrome bitmap images (`72 dpi` MacDraw/MacPaint PICT captures embedded in Word 5.1) distributed across `81` pages. Almost all are commutative diagrams containing no PDF text glyphs or vector paths. Because semantic extraction from 72-dpi bitmaps without OCR/hallucination is unreliable, the pipeline converts each bitmap deterministically at build time into a **locally generated vector PDF fallback** (crisp run-length vector paths), inserts a clearly annotated `% DIAGRAM FALLBACK` figure, and reports all 130 fallbacks separately from semantically reconstructed `tikz-cd` diagrams.
+There are `130` 1-bit monochrome bitmap images (`72 dpi` non-antialiased Classic Mac QuickDraw/MacDraw PICT captures embedded in Word 5.1) distributed across `81` pages. Because these bitmaps are exact 1-bit pixel patterns from a fixed Classic Mac font and arrow set (no anti-aliasing or scan noise), the pipeline includes a deterministic exact-hash QuickDraw glyph recognizer (`src/pdf2latex/diagrams/mac_bitmap_font.py`) and geometric raster arrow/graph parser (`src/pdf2latex/diagrams/raster_parser.py`) that reconstructs **129 / 130** raster diagrams into editable `tikz-cd` environments (including globular 2-cell natural-transformation diagrams). Only **1** textless 3-line fan figure (source page 239) has no labeled commutative structure and is emitted as a deterministic locally generated vector PDF fallback (`diagrams/fallback_p239_i01.pdf`), reported separately from semantic `tikz-cd` reconstructions.
 
 ## 4. Document Hierarchy & Typography
 
@@ -79,20 +79,20 @@ There are `130` 1-bit monochrome bitmap images (`72 dpi` MacDraw/MacPaint PICT c
   - **Part II: Types as Objects** — Chapters 8–12 (pp. 173–289).
 - **Back matter** (PDF pp. 290–300): **Bibliography** (author-year `[YYYY]` hanging-indent entries).
 - **Theorem-like environments**: Consistently formatted with bold number + type (`1.1.1 Definition`, `1.4.3 Proposition`, `9.6.9 Lemma`, `9.6.19 Theorem`, `Corollary`, `Remark`, `Examples`, `Exercise`/`Exercises`, `Proof`), with italic body for formal statements and `♦` ending proofs.
-- **Tables**: Tab-aligned multi-column transition table on PDF page 226 (Section 9.4, Categorical Abstract Machine).
+- **Tables**: Two multi-column tables: the Chapter 1.1 introductory category table (`Category | Objects | Morphisms`) on PDF page 9, and the tab-aligned 6-column transition table on PDF page 226 (Section 9.4, Categorical Abstract Machine).
 - **Footnotes**: `0` footnotes found in the book.
 
-## 5. Proposed Staged Pipeline Architecture
+## 5. Staged Pipeline Architecture
 
 ```text
 inputs/book.pdf
   -> extract/      : Page-level glyph (rawdict + content-stream font metadata), vector path, and image extraction
   -> fonts/        : Deterministic Symbol/MacRoman/WinAnsi/Helvetica/PUA glyph mapping & disposition tracking
-  -> geometry/     : Coordinate normalization, baseline clustering, underline binding, vector arrow/overbrace grouping
-  -> layout/       : Header/footer filtering, line/paragraph grouping, inference-rule & table detection, diagram region segmentation
+  -> geometry/     : Coordinate normalization, anchor-weighted baseline clustering, underline binding, vector arrow/overbrace grouping
+  -> layout/       : Header/footer filtering, hard-return/outdent list & paragraph grouping, inference-rule & table detection, diagram segmentation
   -> mathematics/  : Structured math AST (Sequence, Symbol, Identifier, Script, Fraction, Overbrace, Underline, Delimited, InferenceRule)
-  -> diagrams/     : Vector diagram graph builder -> tikz-cd serializer; deterministic vector fallback generator for bitmap diagrams
-  -> document/     : Front matter, Parts, Chapters, Sections, theorem-like environments, cross-page merging, cross-refs, bibliography
-  -> emit/         : Clean, idiomatic, deterministic LaTeX book emitter (main.tex, preamble.tex, macros.tex, frontmatter/, chapters/, diagrams/, bibliography.tex)
-  -> validate/     : Glyph disposition accounting, structural checks, math checks, pdflatex compilation, coverage & diff reporting
+  -> diagrams/     : Vector diagram graph parser + 72-dpi QuickDraw raster parser -> editable tikz-cd (plus 1 local vector fallback)
+  -> document/     : Front matter, Parts, Chapters, Sections, amsthm/faithful environments, BibTeX parser & citation linker, cross-refs
+  -> emit/         : Idiomatic (default) and faithful deterministic LaTeX emitter (main.tex, preamble.tex, macros.tex, chapters/, bibliography.bib)
+  -> validate/     : 100% glyph accounting, math checks, pdflatex + bibtex + fixed-point makeindex compilation, benchmark & determinism checks
 ```

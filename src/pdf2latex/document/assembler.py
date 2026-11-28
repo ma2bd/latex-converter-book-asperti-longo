@@ -330,7 +330,31 @@ def _render_blocks_to_latex(
                 ):
                     out.append(r"\leavevmode")
                 if desired_list == "enumerate":
-                    out.append(r"\begin{enumerate}[label=\arabic*.]")
+                    # If this enumeration starts at `2.` and the immediately preceding prose line
+                    # contained an inline ` 1. ...` (e.g. Def 2.4.1.5 `bijective and 1. ...`), split
+                    # `1.` into the first `\item`! Otherwise preserve `start=N` for resumed lists.
+                    m_num = re.match(r"^(\d+)[.)]$", marker)
+                    start_n = int(m_num.group(1)) if m_num else 1
+                    promoted_first_item: str | None = None
+                    if start_n == 2:
+                        # Look back at the immediately preceding non-blank, non-comment line
+                        p_idx = len(out) - 1
+                        while p_idx >= 0 and (out[p_idx] == "" or out[p_idx].startswith("%")):
+                            p_idx -= 1
+                        if p_idx >= 0 and not out[p_idx].startswith("\\"):
+                            m_inl1 = re.match(r"^(.*?\S)\s+1\.\s+(.+)$", out[p_idx])
+                            if m_inl1:
+                                out[p_idx] = m_inl1.group(1)
+                                promoted_first_item = m_inl1.group(2)
+                                start_n = 1
+                    if start_n > 1:
+                        out.append(f"\\begin{{enumerate}}[label=\\arabic*.,start={start_n}]")
+                    else:
+                        out.append(r"\begin{enumerate}[label=\arabic*.]")
+                    if promoted_first_item is not None:
+                        if promoted_first_item.startswith("["):
+                            promoted_first_item = "{}" + promoted_first_item
+                        out.append(f"  \\item {promoted_first_item}")
                 else:
                     out.append(r"\begin{itemize}")
             item_body = blk.latex
