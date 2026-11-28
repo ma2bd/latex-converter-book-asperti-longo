@@ -3,9 +3,9 @@ requires = ["setuptools>=68.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "pdf2latex"
+name = "latex-converter-book-asperti-longo"
 version = "0.1.0"
-description = "Deterministic PDF-to-LaTeX reconstruction pipeline for Categories, Types, and Structures (Asperti & Longo, 1991)"
+description = "Experimental, deterministic PDF-to-LaTeX reconstruction pipeline for Categories, Types, and Structures (Asperti & Longo, 1991)"
 readme = "README.md"
 requires-python = ">=3.11"
 license = {text = "MIT"}

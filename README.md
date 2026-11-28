@@ -1,4 +1,4 @@
-# pdf2latex — Deterministic PDF-to-LaTeX Reconstruction for *Categories, Types, and Structures*
+# Deterministic PDF-to-LaTeX Reconstruction for *Categories, Types, and Structures*
 
 A reproducible, open-source, experimental conversion pipeline that reconstructs clean, editable LaTeX source files from the original PDF of:
 
